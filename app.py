@@ -31,6 +31,19 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, WebDriverException
 
 # ==========================================================
+# MÓDULOS NUEVOS (archivos aparte, junto a app.py):
+#   nexus_codigos.py  — búsqueda/verificación de UDI-DI y GMDN en bases internacionales
+#   nexus_semantico.py — lógica del estándar semántico (tabla de códigos, hoja de referencias, faltantes)
+#   nexus_dossier.py  — dossier foliado (separadoras, folios, marcadores, SOMETER)
+#   nexus_ui.py       — las pantallas de Streamlit de lo anterior
+# Se importan dentro de cada pantalla: si falta un archivo, la app sigue funcionando y solo avisa.
+# ==========================================================
+try:
+    import nexus_codigos as _nxc
+except Exception:
+    _nxc = None
+
+# ==========================================================
 # CONFIGURACIÓN GLOBAL
 # ==========================================================
 SCOPE = ['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
@@ -2638,7 +2651,7 @@ def _texto_pdf_es_confiable(texto, umbral_basura=0.12, umbral_tokens_basura=0.30
     librerías de extracción sacan 'glifos' crudos en vez de letras reales.
 
     Se combinan dos señales, porque una sola no alcanza:
-    1. Caracteres claramente inválidos (símbolo de reemplazo �, Área de Uso
+    1. Caracteres claramente inválidos (símbolo de reemplazo  , Área de Uso
        Privado de Unicode, caracteres de control) -- detecta el caso típico.
     2. Proporción de 'palabras' (separadas por espacio) que no tienen NI UNA
        letra o número -- detecta el caso visto en la práctica, donde el
@@ -3121,7 +3134,7 @@ def _buscar_codigos_udi_en_documento(texto_pdf, referencias, pdf_bytes=None, avi
 CHECKLIST_DM = [
     {"item": 2,  "articulo": "Art.19 lit. b", "titulo": "Poder (si aplica)",
      "sigla": "PODER",
-     "descripcion": "Poder para tramitar el registro sanitario, cuando la solicitud sea presentada por un apoderado. Puede ser especial (nombre del poderdante, nombre del abogado titulado, trámites para los que está facultado) o general (escritura pública o certificado de existencia y representación legal). Si fue otorgado en el extranjero debe estar consularizado/legalizado o apostillado.",
+     "descripcion": "SOLO APLICA si la solicitud la presenta un tercero como apoderado (no se pide cuando Tree Global Trading hace el trámite a nombre del cliente). Poder para tramitar el registro sanitario, cuando la solicitud sea presentada por un apoderado. Puede ser especial (nombre del poderdante, nombre del abogado titulado, trámites para los que está facultado) o general (escritura pública o certificado de existencia y representación legal). Si fue otorgado en el extranjero debe estar consularizado/legalizado o apostillado.",
      "riesgos": ["I", "IIA", "IIB", "III"]},
     {"item": 3,  "articulo": "",              "titulo": "Comprobante de pago",
      "sigla": "PAGO",
@@ -3129,7 +3142,7 @@ CHECKLIST_DM = [
      "riesgos": ["I", "IIA", "IIB", "III"]},
     {"item": 4,  "articulo": "Art.29 lit. b", "titulo": "Certificado de Venta Libre — CVL (productos importados)",
      "sigla": "CVL",
-     "descripcion": "Emitido por la autoridad sanitaria del país de origen o de referencia (Canadá, Japón, Australia, Unión Europea o EE.UU.). Debe indicar el fabricante y el nombre del dispositivo con sus referencias. Vigencia de 1 año si no se declara otra. Debe estar consularizado/legalizado o apostillado, y acompañado de traducción oficial.",
+     "descripcion": "Criterios de revisión: (1) expedido por la autoridad sanitaria competente del país de origen o de referencia (Canadá, Japón, Australia, Unión Europea o EE.UU.); (2) apostillado o consularizado; (3) el apostille debe corresponder a la MISMA persona que firma el CVL (si no coincide es lo más grave de la revisión); (4) nunca firmado por un notario ni por un tercero; (5) vigente (1 año desde la expedición si no declara otra vigencia). Debe indicar el fabricante y el nombre del dispositivo con sus referencias. La traducción oficial se hace al final: que no esté en español no es motivo de incumplimiento.",
      "riesgos": ["I", "IIA", "IIB", "III"]},
     {"item": 5,  "articulo": "Art.29 lit. d", "titulo": "Autorización del fabricante (productos importados)",
      "sigla": "AUT FABRICANTE",
@@ -3237,12 +3250,18 @@ def _analizar_documento_dossier_dm(texto_pdf, items_aplicables, pdf_bytes=None):
         "no menciona un dato exigido), indícalo en el comentario.\n"
         "3. Si el contenido es muy corto, está en blanco, o no se puede "
         "interpretar bien (incluso como imagen), dilo en el comentario y usa "
-        "conforme='no_determinable'.\n\n"
+        "conforme='no_determinable'.\n"
+        "4. IDIOMA: que el documento no esté en español NO es un incumplimiento (las "
+        "traducciones se hacen al final, cuando ya están todos los documentos); no lo "
+        "menciones como observación. Lo que importa es que el documento esté y esté bien.\n"
+        "5. SÉ CONCISO Y AL GRANO: si el documento sirve, el comentario es solo 'Cumple.' "
+        "(o una frase corta si hay algo útil que anotar); si NO sirve, di únicamente por qué, "
+        "en una o dos frases. No agregues explicaciones de más.\n\n"
         f"LISTA DE DOCUMENTOS REQUERIDOS PARA ESTE TRÁMITE:\n{lista_items}\n\n"
         "Responde ÚNICAMENTE con un JSON con este formato exacto, sin texto "
         "adicional, sin comentarios y sin marcado markdown (sin ```):\n"
         '{"item": numero_o_null, "confianza": "alta|media|baja", '
-        '"conforme": true_o_false_o_"no_determinable", "comentario": "explicación breve en español, máximo 3 líneas"}'
+        '"conforme": true_o_false_o_"no_determinable", "comentario": "breve, en español, máximo 2 líneas"}'
     )
     mensaje_usuario = texto_pdf[:15000] if texto_pdf else (
         "(Este documento no tiene texto extraíble por métodos normales — "
@@ -4045,6 +4064,8 @@ def _procesar_detalle_accessgudid(href, ref, session, headers, company_names_fil
                 return None
             soup2 = BeautifulSoup(res.text, 'html.parser')
             texto = soup2.get_text()
+            # El aviso del NIH ("Executive Order 14434…") trae un número de 5 dígitos que no debe confundirse con un código GMDN.
+            texto = re.sub(r"(?i)Executive\s+Order\s+\d+", " ", texto)
             lineas = [l.strip() for l in texto.split('\n') if l.strip()]
 
             company = "No encontrado"
@@ -4057,10 +4078,15 @@ def _procesar_detalle_accessgudid(href, ref, session, headers, company_names_fil
                 return "FILTRADO_FABRICANTE"
 
             gmdn_code = "No encontrado"
-            for p in texto.replace(':', ' ').replace('(', ' ').replace(')', ' ').split():
-                if p.isdigit() and len(p) == 5:
-                    gmdn_code = p
-                    break
+            # Primero se busca el código justo después de la etiqueta "GMDN Term Code"; si no está, el método anterior.
+            m_code = re.search(r"GMDN\s*Term\s*Code\D{0,400}?\b(\d{5})\b", texto, re.IGNORECASE | re.DOTALL)
+            if m_code:
+                gmdn_code = m_code.group(1)
+            else:
+                for p in texto.replace(':', ' ').replace('(', ' ').replace(')', ' ').split():
+                    if p.isdigit() and len(p) == 5:
+                        gmdn_code = p
+                        break
 
             gmdn_def, gmdn_status = "No encontrado", "No encontrado"
             for i2, l in enumerate(lineas):
@@ -4794,6 +4820,72 @@ def _procesar_referencia_eudamed(driver, referencia, primera_vez, limite_resulta
 
 
 # ==========================================================
+# ADAPTADOR EUDAMED PARA EL MOTOR DE CÓDIGOS (nexus_codigos.py)
+# Reutiliza el scraper de arriba (el mismo de Extracción Masiva) y devuelve los resultados
+# en el formato del motor: un candidato por UDI-DI, con coincidencia de referencia y afinidad
+# del fabricante calculadas por el motor. No inventa nada: solo lo que EUDAMED muestra.
+# ==========================================================
+def _agencia_normalizada_eudamed(valor):
+    v = str(valor or "").upper()
+    for nombre in ("GS1", "HIBCC", "ICCBBA"):
+        if nombre in v:
+            return nombre
+    return ""
+
+
+def _eudamed_para_codigos(refs, fabricante):
+    if _nxc is None:
+        return {}
+    salida = {}
+    try:
+        driver = _crear_driver_eudamed()
+    except Exception as e:
+        return {r: _nxc.resultado_fuente("error", [], f"No se pudo iniciar Chromium: {str(e)[:140]}") for r in refs}
+    primera = True
+    try:
+        for ref in refs:
+            try:
+                filas = _procesar_referencia_eudamed(driver, ref, primera)
+                primera = False
+            except Exception as e:
+                salida[ref] = _nxc.resultado_fuente("error", [], _mensaje_error_limpio(e))
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+                try:
+                    driver = _crear_driver_eudamed()
+                    primera = True
+                except Exception as e2:
+                    for r in refs:
+                        salida.setdefault(r, _nxc.resultado_fuente("error", [], f"Chromium dejó de responder: {str(e2)[:100]}"))
+                    return salida
+                continue
+            cands, hubo_error = [], False
+            for f in filas:
+                di = str(f.get("Codigo_UDI_DI", "")).strip()
+                if di == "Error":
+                    hubo_error = True
+                    continue
+                if di in ("", "Sin resultados", "No encontrado") or di.startswith("⚠"):
+                    continue
+                cands.append(_nxc.crear_candidato(
+                    ref, "UE · EUDAMED", di, _agencia_normalizada_eudamed(f.get("Agencia_Emisora")),
+                    str(f.get("Referencia_Eudamed", "") or "").replace("No encontrado", ""),
+                    str(f.get("Fabricante", "") or ""), str(f.get("Nombre_Dispositivo", "") or ""), fabricante,
+                    url="https://ec.europa.eu/tools/eudamed/#/screen/search-device",
+                    nota=str(f.get("Nota_Revision", "") or "")))
+            salida[ref] = _nxc.resultado_fuente("ok" if cands else ("error" if hubo_error else "sin_resultados"), cands,
+                                                "Error leyendo el detalle en EUDAMED" if (hubo_error and not cands) else "")
+    finally:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+    return salida
+
+
+# ==========================================================
 # FUNCIONES DE IA (GEMINI) — más robustas: reintentan también
 # ante errores de red (no solo 503/429), avisan si la respuesta
 # viene vacía por el filtro de seguridad de Gemini, y usan más
@@ -4814,7 +4906,7 @@ def _obtener_api_key_gemini():
             return None
 
 
-def _llamar_gemini_api(system_prompt, mensajes, modelo=MODELO_IA_CALIDAD, max_tokens=900, pdf_bytes=None, timeout=45):
+def _llamar_gemini_api(system_prompt, mensajes, modelo=MODELO_IA_CALIDAD, max_tokens=900, pdf_bytes=None, timeout=45, temperatura=0.0):
     """Llama a la API de Gemini. Reintenta automáticamente ante:
     - Errores de red/timeout (problemas de conexión transitorios)
     - 503 (modelo saturado) y 429 (límite de tasa)
@@ -4854,6 +4946,7 @@ def _llamar_gemini_api(system_prompt, mensajes, modelo=MODELO_IA_CALIDAD, max_to
         "contents": contenidos,
         "generationConfig": {
             "maxOutputTokens": max_tokens,
+            "temperature": temperatura,  # 0 = determinista: el mismo documento da la misma lectura
             "thinkingConfig": {"thinkingBudget": 0},
         },
     }
@@ -7828,6 +7921,23 @@ else:
             elif not archivos_dossier_dm:
                 st.info("👈 Sube los documentos PDF para comenzar el análisis.")
 
+            # ---- Dossier foliado (separadoras, folios, marcadores y cortes SOMETER) ----
+            try:
+                import nexus_ui as _nxui_d
+                _cache_fol = st.session_state.get("dm_cache") or {}
+                _vigente = _cache_fol.get("riesgo") == riesgo_dossier
+                _nxui_d.render_dossier_foliado({
+                    "checklist": CHECKLIST_DM,
+                    "resultados": _cache_fol.get("resultados") if _vigente else None,
+                    "bytes_por_archivo": _cache_fol.get("bytes_por_archivo") if _vigente else None,
+                    "equipo": equipo_dossier, "riesgo": riesgo_dossier,
+                    "registrar_log": registrar_log,
+                    "usuario": st.session_state.get("usuario_activo_real", ""),
+                })
+            except ImportError as _e_nxd:
+                st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_dossier.py y nexus_ui.py. "
+                         f"Detalle: {_e_nxd}")
+
         elif tramite_elegido == OPCIONES_TRAMITE[4]:
             st.markdown("##### Datos del trámite")
             equipo_mod = st.text_input("Nombre del equipo / producto", key="txt_equipo_mod")
@@ -8119,8 +8229,9 @@ else:
         st.session_state.setdefault("rs_docs", [])
         st.session_state.setdefault("rs_docs_firmas", [])
 
-        tab_lista, tab_docs, tab_cons, tab_port = st.tabs([
-            "1️⃣ Registros de clientes", "2️⃣ Documentos", "3️⃣ Consolidado de referencias", "🏢 Buscar por titular"
+        tab_lista, tab_docs, tab_cons, tab_port, tab_cod = st.tabs([
+            "1️⃣ Registros de clientes", "2️⃣ Documentos", "3️⃣ Consolidado de referencias", "🏢 Buscar por titular",
+            "4️⃣ Códigos UDI-DI y GMDN"
         ])
 
         def _reemplazar_tabla_rs(nueva):
@@ -8714,6 +8825,22 @@ else:
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         key="rs_dl_portafolio", use_container_width=True
                     )
+
+        with tab_cod:
+            try:
+                import nexus_ui as _nxui
+                _nxui.render_tab_codigos({
+                    "bytes_plantilla": _bytes_plantilla_estandar_semantico,
+                    "extraer_texto_pdf": _extraer_texto_pdf,
+                    "texto_confiable": _texto_pdf_es_confiable,
+                    "buscar_en_documento": _buscar_codigos_udi_en_documento,
+                    "eudamed_fn": _eudamed_para_codigos,
+                    "registrar_log": registrar_log,
+                    "usuario": st.session_state.get("usuario_activo_real", ""),
+                })
+            except ImportError as _e_nx:
+                st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_codigos.py, nexus_semantico.py, "
+                         f"nexus_dossier.py y nexus_ui.py. Detalle: {_e_nx}")
 
     # ==========================================================
     # VISTA 4: PANEL ADMIN
