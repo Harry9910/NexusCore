@@ -25,13 +25,14 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 import threading
 import urllib.parse
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import requests
 
-VERSION_MOTOR = "1.0"
+VERSION_MOTOR = "2.0"
 _UA = "NexusCore/1.0 (consulta de solo lectura; asuntos regulatorios)"
 
 URL_OPENFDA_UDI = "https://api.fda.gov/device/udi.json"
@@ -149,6 +150,28 @@ _GS1_PREFIJOS = [
 ]
 
 
+_ERRORES_EXCEL = ("#N/A", "#N/D", "#REF!", "#¡REF!", "#VALUE!", "#¡VALOR!", "#NAME?", "#¿NOMBRE?", "#DIV/0!", "#¡DIV/0!", "#NULL!", "#NUM!", "#¡NUM!")
+
+
+def clasificar_di(valor) -> Tuple[str, str]:
+    """Distingue un código UDI-DI de lo que el equipo escribe cuando NO hay código («without GTIN code», «SIN CONFIRMAR»,
+    «NO TIENE CODIGO ASIGNADO», «NO REPORTAR», «#N/A»…). En 18.800 filas reales de libros anteriores, 2.500 filas traían
+    texto de ese tipo en la columna del UDI-DI: si se tratara como código se escribiría tal cual en el archivo de INVIMA.
+    Devuelve (clase, texto): 'codigo' | 'vacio' | 'placeholder' | 'error_excel'. NUNCA modifica ni «arregla» un código."""
+    s = "" if valor is None else str(valor).strip()
+    if s == "" or s.lower() in ("nan", "none", "null"):
+        return "vacio", ""
+    if s.startswith("#") or s.upper() in _ERRORES_EXCEL:
+        return "error_excel", s
+    if re.fullmatch(r"\d[\d ]{4,}\d", s):          # solo dígitos (con algún espacio tecleado): sigue siendo un código
+        return "codigo", s
+    if re.search(r"\s", s) or not re.search(r"\d", s):
+        return "placeholder", s
+    if (re.fullmatch(r"[=&+][A-Za-z0-9./\-(),]+", s) or re.fullmatch(r"[A-Za-z0-9./\-()]+", s)) and len(s) >= 6:
+        return "codigo", s
+    return "placeholder", s
+
+
 def gs1_origen_orientativo(di) -> str:
     """País de la organización GS1 que asignó el prefijo (orientativo; ayuda a decidir en qué base buscar)."""
     d = str(di or "").strip()
@@ -169,6 +192,35 @@ def gs1_origen_orientativo(di) -> str:
 # Capa de red (educada y honesta con los errores)
 # ----------------------------------------------------------------------------------------
 _lock_red = threading.Lock()
+
+# Avisos generados por las consultas (p. ej. llave de openFDA inválida). La pantalla los lee con tomar_avisos().
+_lock_avisos = threading.Lock()
+_AVISOS: List[str] = []
+
+
+def _registrar_aviso(texto: str) -> None:
+    with _lock_avisos:
+        if texto not in _AVISOS:
+            _AVISOS.append(texto)
+
+
+def tomar_avisos() -> List[str]:
+    """Devuelve (y vacía) los avisos de las consultas recientes."""
+    with _lock_avisos:
+        salida = list(_AVISOS)
+        _AVISOS.clear()
+    return salida
+
+
+def llave_openfda_valida(valor) -> Optional[str]:
+    """Devuelve la llave limpia si parece una llave real de api.data.gov (≈40 letras y números).
+    Si está vacía o es el texto de ejemplo ('tu-llave', 'tu-llave-aqui', etc.) devuelve None: se busca sin llave."""
+    v = str(valor or "").strip().strip("\"'").strip()
+    if len(v) < 20 or re.search(r"\s", v):
+        return None
+    if re.search(r"(?i)llave|tu[-_ ]|your|aqu[ií]|example|ejemplo|x{5,}|[<>]", v):
+        return None
+    return v
 _ultimo_golpe: Dict[str, float] = {}
 
 
@@ -200,10 +252,16 @@ def _pedir(metodo, url, *, params=None, data=None, headers=None, sesion=None, ti
                 continue
             return r.status_code, r.text, None
         except requests.RequestException as e:
-            ultimo_err = f"{type(e).__name__}: {str(e)[:120]}"
+            ultimo_err = f"{type(e).__name__}: {sin_secretos(e)[:120]}"
             if intento < reintentos:
                 time.sleep(3 * (intento + 1))
     return None, None, ultimo_err or "sin respuesta"
+
+
+def sin_secretos(texto) -> str:
+    """Quita de un mensaje de error el valor de llaves/tokens que viajan en la URL (requests incluye la URL completa en
+    «Max retries exceeded with url: …?api_key=…»)."""
+    return re.sub(r"(?i)\b((?:api[_-]?key|key|token|access_token|apikey)=)[^&\s)\"']+", r"\1***", str(texto))
 
 
 def _json(texto):
@@ -290,12 +348,18 @@ def _grupo_producto(c: dict) -> str:
 
 
 _ORDEN_CONF = {"ALTA": 0, "MEDIA": 1, "BAJA": 2, "": 3}
-_ORDEN_TIPO = {"Primary": 0, "Unit of Use": 1, "Package": 2}
+_ORDEN_TIPO = {"Primary": 0, "Unit of Use": 1, "Package": 2, "Previous": 5}   # PARCHE 3: 'Previous' (DI reemplazado) al final
+
+
+def _en_distribucion(c: dict) -> bool:
+    return (c.get("estado_comercial") or "").startswith("In Commercial")
 
 
 def _ordenar(cands: List[dict]) -> List[dict]:
+    # PARCHE 3: a igual confianza y tipo, primero el DI que sigue en distribución comercial (en la muestra real el DI de Harry
+    # estaba "In Commercial Distribution" en 71 de 73 casos con varios DI para la misma referencia)
     return sorted(cands, key=lambda c: (_ORDEN_CONF.get(c["confianza"], 3), _ORDEN_TIPO.get(c["tipo_di"], 3),
-                                        c["fuente"], c["udi_di"]))
+                                        0 if _en_distribucion(c) else 1, c["fuente"], c["udi_di"]))
 
 
 # ----------------------------------------------------------------------------------------
@@ -303,6 +367,14 @@ def _ordenar(cands: List[dict]) -> List[dict]:
 # ----------------------------------------------------------------------------------------
 def _limpiar_para_consulta(ref) -> str:
     return re.sub(r'["\\\n\r]', " ", str(ref or "")).strip()
+
+
+def _limpiar_para_openfda(ref) -> str:
+    """PARCHE 1. openFDA responde HTTP 400 si la consulta trae ';' o caracteres no ASCII (probado con peticiones reales).
+    El índice tokeniza por puntuación, así que cambiarlos por espacio no altera los tokens buscados.
+    (NMPA sigue usando _limpiar_para_consulta: allí el nombre de empresa va en chino.)"""
+    t = unicodedata.normalize("NFKD", str(ref or "")).encode("ascii", "ignore").decode("ascii")
+    return " ".join(re.sub(r"[^A-Za-z0-9 .\-_/]", " ", t).split())
 
 
 def _registros_openfda_a_candidatos(registros: List[dict], ref_buscada: str, fabricante: Optional[str]) -> List[dict]:
@@ -357,26 +429,44 @@ def buscar_openfda(referencias: Iterable[str], fabricante: Optional[str] = None,
     unicas = list(dict.fromkeys(refs))
     resultado: Dict[str, dict] = {r: {"estado": "sin_resultados", "candidatos": [], "detalle": ""} for r in unicas}
 
+    # La llave es opcional: si viene vacía o con el texto de ejemplo se busca sin ella (y se avisa), en vez de fallar.
+    llave = [llave_openfda_valida(api_key)]
+    if str(api_key or "").strip() and not llave[0]:
+        _registrar_aviso("La llave de openFDA que está en Secrets (openfda_api_key) no parece una llave real "
+                         "(¿quedó el texto de ejemplo?): la búsqueda se hizo SIN llave. Pega la llave verdadera o borra esa línea de Secrets.")
+
     def consultar(lista: List[str], limite=100, saltar=0):
-        busq = [f'catalog_number:"{_limpiar_para_consulta(r)}"' for r in lista] + \
-               [f'version_or_model_number:"{_limpiar_para_consulta(r)}"' for r in lista]
-        params = {"search": " OR ".join(busq), "limit": limite}
-        if saltar:
-            params["skip"] = saltar
-        if api_key:
-            params["api_key"] = api_key
-        st, txt, err = _pedir("GET", URL_OPENFDA_UDI, params=params)
+        busq = [f'catalog_number:"{_limpiar_para_openfda(r)}"' for r in lista] + \
+               [f'version_or_model_number:"{_limpiar_para_openfda(r)}"' for r in lista]
+        for _vuelta in range(2):
+            params = {"search": " OR ".join(busq), "limit": limite}
+            if saltar:
+                params["skip"] = saltar
+            if llave[0]:
+                params["api_key"] = llave[0]
+            st, txt, err = _pedir("GET", URL_OPENFDA_UDI, params=params)
+            if st == 403 and llave[0] and "API_KEY_INVALID" in (txt or ""):
+                llave[0] = None  # openFDA no la acepta: se repite la consulta sin llave
+                _registrar_aviso("openFDA rechazó la llave de Secrets (openfda_api_key) por no ser válida: la búsqueda se hizo SIN llave. "
+                                 "Revísala o borra esa línea de Secrets.")
+                continue
+            break
         if st == 404:
             return "vacio", [], 0, ""
+        if st == 403 and "API_KEY_MISSING" in (txt or ""):
+            return "error", [], 0, ("openFDA ahora exige una llave gratuita: pídela en open.fda.gov/apis/authentication "
+                                    "y agrégala en Secrets como openfda_api_key.")
+        if st == 429:
+            return "error", [], 0, ("se alcanzó el límite de consultas de openFDA (sin llave: 1.000 al día por IP; con llave gratuita: 120.000). "
+                                    "Agrega openfda_api_key en Secrets o reintenta más tarde.")
         if st != 200:
-            return "error", [], 0, err or f"HTTP {st}"
+            return "error", [], 0, "Error de red/servidor: " + (err or f"HTTP {st}")
         j = _json(txt) or {}
         return "ok", j.get("results", []), (j.get("meta", {}).get("results", {}) or {}).get("total", 0), ""
 
     hechos = 0
-    for i in range(0, len(unicas), max(1, tam_lote)):
-        lote = unicas[i:i + tam_lote]
-        estado, regs, total, err = consultar(lote)
+    def _procesar_lote(lote, estado, regs, total, err):
+        nonlocal hechos
         if estado == "ok" and total > len(regs):
             # el lote devolvió más de lo que cabe en una página: se pide ref por ref (con paginación)
             regs = []
@@ -396,7 +486,7 @@ def buscar_openfda(referencias: Iterable[str], fabricante: Optional[str] = None,
                 regs += regs_r
         for r in lote:
             if estado == "error":
-                resultado[r] = {"estado": "error", "candidatos": [], "detalle": f"Error de red/servidor: {err}"}
+                resultado[r] = {"estado": "error", "candidatos": [], "detalle": str(err)}
                 continue
             cands = _registros_openfda_a_candidatos(regs, r, fabricante) if estado == "ok" else []
             # sin duplicados exactos
@@ -408,8 +498,22 @@ def buscar_openfda(referencias: Iterable[str], fabricante: Optional[str] = None,
                     unic.append(c)
             resultado[r] = {"estado": "ok" if unic else "sin_resultados", "candidatos": _ordenar(unic), "detalle": ""}
             hechos += 1
+
+    def consultar_aislando(lote):
+        """PARCHE 2. Devuelve [(sublote, estado, regs, total, err)]. Ante HTTP 400 divide el lote a la mitad
+        (así una sola referencia mala ya no marca como 'error' a las otras 9)."""
+        estado, regs, total, err = consultar(lote)
+        if estado == "error" and "HTTP 400" in str(err) and len(lote) > 1:
+            m = len(lote) // 2
+            return consultar_aislando(lote[:m]) + consultar_aislando(lote[m:])
+        return [(lote, estado, regs, total, err)]
+
+    for i in range(0, len(unicas), max(1, tam_lote)):
+        lote_completo = unicas[i:i + tam_lote]
+        for lote, estado, regs, total, err in consultar_aislando(lote_completo):
+            _procesar_lote(lote, estado, regs, total, err)
         if progreso:
-            progreso(min(i + len(lote), len(unicas)), len(unicas), "FDA (GUDID)")
+            progreso(min(i + len(lote_completo), len(unicas)), len(unicas), "FDA (GUDID)")
     return resultado
 
 
@@ -447,6 +551,39 @@ def consultar_gudid_por_di(di: str) -> dict:
     return {"estado": "ok", "datos": datos, "detalle": ""}
 
 
+_REF_VACIAS = {"N/A", "NA", "N.A.", "NONE", "NULL", "-", "NO APLICA", "NOT APPLICABLE"}
+
+
+def _referencia_afin(referencia, refs_fuente, marca="") -> str:
+    """PARCHE 4. Motivo por el que una referencia que NO coincide exacta sí se parece a lo que tiene la fuente ('' si no hay relación).
+    Medido en 105 verificaciones REFERENCIA_DISTINTA reales: la gran mayoría eran el mismo producto escrito de otra forma."""
+    import difflib
+    k = clave_ref(referencia)
+    if not k:
+        return ""
+    for rf in refs_fuente:
+        if tipo_coincidencia(referencia, rf) == "parcial":
+            return "una contiene a la otra"
+    km = clave_ref(marca)
+    if km and len(km) >= 4 and len(k) >= 4:
+        if k == km:
+            return "la referencia del archivo es el nombre comercial (marca) de la fuente"
+        if km in k:
+            return f"solo coincide la marca de la fuente ({marca})"
+        if k in km:
+            return "la referencia del archivo forma parte del nombre comercial de la fuente"
+    toks = {clave_ref(t) for t in re.split(r"[\s,;:()]+", str(referencia)) if len(clave_ref(t)) >= 3}
+    for rf in refs_fuente:
+        kr = clave_ref(rf)
+        if len(kr) >= 3 and kr in toks:
+            return "la referencia de la fuente aparece dentro del texto de la del archivo"
+    for rf in refs_fuente:
+        kr = clave_ref(rf)
+        if min(len(k), len(kr)) >= 6 and difflib.SequenceMatcher(None, k, kr).ratio() >= 0.85:
+            return "casi igual (¿errata en alguno de los dos?)"
+    return ""
+
+
 def verificar_di(di: str, referencia: Optional[str] = None, fabricante: Optional[str] = None,
                  consultar_nmpa_tambien="auto") -> dict:
     """Contrasta un UDI-DI que viene de un documento/cliente con las bases públicas.
@@ -465,17 +602,35 @@ def verificar_di(di: str, referencia: Optional[str] = None, fabricante: Optional
     origen = gs1_origen_orientativo(d)
     errores = []
 
-    g = consultar_gudid_por_di(d)
+    # PARCHE 4a: GUDID guarda todo GTIN de 12/13 dígitos con 14 (cero a la izquierda): en la muestra real 0 de 298 DI existentes
+    # estaban sin rellenar, y 126 de 387 DI reportados por Harry daban NO_ENCONTRADO solo por eso. Se CONSULTA la forma de 14
+    # dígitos (salvo prefijo colombiano, que no está en GUDID); el código del archivo NO se modifica ni se devuelve cambiado.
+    consulta = d.zfill(14) if (re.fullmatch(r"\d{12,13}", d) and not origen.startswith("Colombia")) else d
+    g = consultar_gudid_por_di(consulta)
+    if consulta != d and g["estado"] == "ok":
+        alertas.append(f"GUDID lo registra como {consulta} (GTIN-14 = cero + el código del archivo). El código del archivo NO se modificó.")
     if g["estado"] == "ok":
         x = g["datos"]
-        refs_fuente = list(dict.fromkeys(r for r in (x["referencia_catalogo"], x["referencia_modelo"]) if r))
+        # PARCHE 4b: 'N/A' o vacío no es una referencia
+        refs_fuente = list(dict.fromkeys(r for r in (x["referencia_catalogo"], x["referencia_modelo"]) if r and r.upper() not in _REF_VACIAS))
+        motivo = ""
         if referencia:
             tipos = [tipo_coincidencia(referencia, r) for r in refs_fuente]
             coincide = any(t in ("exacta", "equivalente") for t in tipos)
+            if not coincide and refs_fuente:
+                motivo = _referencia_afin(referencia, refs_fuente, x.get("marca", ""))
         else:
             coincide = None
         af = afinidad_empresa(fabricante, x["fabricante_fuente"]) if fabricante else None
-        if coincide is False:
+        if referencia and not refs_fuente:
+            ver = "SIN_REFERENCIA_EN_FUENTE"
+            det = (f"GUDID tiene este DI (producto «{x.get('marca') or x.get('descripcion', '')[:40]}», empresa {x['fabricante_fuente']}) "
+                   f"pero sin referencia/modelo utilizable: no se puede comparar con {referencia}.")
+        elif coincide is False and motivo:
+            ver = "REFERENCIA_PARCIAL"
+            det = (f"En GUDID este DI pertenece a {' / '.join(refs_fuente)} (marca {x.get('marca', '')}); la referencia del archivo ({referencia}) "
+                   f"no es idéntica pero se parece: {motivo}. No se da por confirmada: revisar.")
+        elif coincide is False:
             ver = "REFERENCIA_DISTINTA"
             det = f"En GUDID este DI pertenece a la referencia {' / '.join(refs_fuente) or '(sin referencia)'}, no a {referencia}."
         elif coincide and af is not None and af < 0.25:
@@ -621,7 +776,7 @@ def buscar_codigos(referencias: Iterable[str], fabricante: Optional[str] = None,
         try:
             por_fuente[nombre] = fn(refs, fabricante)
         except Exception as e:  # una fuente externa que falla no tumba a las demás
-            por_fuente[nombre] = {r: {"estado": "error", "candidatos": [], "detalle": f"{type(e).__name__}: {str(e)[:100]}"} for r in refs}
+            por_fuente[nombre] = {r: {"estado": "error", "candidatos": [], "detalle": f"{type(e).__name__}: {sin_secretos(e)[:100]}"} for r in refs}
 
     final: Dict[str, dict] = {}
     for ref in refs:
@@ -633,11 +788,16 @@ def buscar_codigos(referencias: Iterable[str], fabricante: Optional[str] = None,
                 errores.append(f"{nombre}: {r.get('detalle', '')}")
             cands += r.get("candidatos", [])
         cands = _ordenar(cands)
-        fiables = [c for c in cands if c["confianza"] in ("ALTA", "MEDIA")]
+        # PARCHE 3: un DI 'Previous' (ya reemplazado por el fabricante) no cuenta como candidato fiable (sigue visible en la lista)
+        fiables = [c for c in cands if c["confianza"] in ("ALTA", "MEDIA") and c.get("tipo_di") != "Previous"]
         # el DI de la caja y el DI de la unidad que contiene son el MISMO producto: cuentan como un solo grupo
         grupos_fiables = {_grupo_producto(c) for c in fiables}
+        vivos = [c for c in fiables if _en_distribucion(c)]
         if fiables and len(grupos_fiables) == 1:
             estado = "encontrado"
+        elif len({_grupo_producto(c) for c in vivos}) == 1 and len(grupos_fiables) > 1:
+            # PARCHE 3b: varios DI para la misma referencia, pero solo uno sigue en distribución comercial
+            estado, fiables = "encontrado", vivos
         elif cands:
             estado = "revisar"
         elif errores and len(errores) == len(consultadas):

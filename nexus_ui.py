@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-nexus_ui.py — Pantallas de Streamlit para las funciones nuevas de NexusCore:
-  render_tab_codigos(ctx)      -> pestaña «4️⃣ Códigos UDI-DI y GMDN» del módulo Registros Sanitarios
+nexus_ui.py — Pantallas de Streamlit de NexusCore para Estándar Semántico y Dossier:
+  render_tab_codigos(ctx)      -> «🧭 Flujo guiado» de Estándar Semántico: referencias → códigos UDI-DI/GMDN → atributos →
+                                  verificación → control de calidad (equipo de revisores) → archivos listos para INVIMA
+  render_diagnostico(ctx)      -> «🩺 Diagnóstico»: qué está configurado y qué falta (sin mostrar ningún secreto)
   render_dossier_foliado(ctx)  -> sección «Armar dossier foliado» de Creación de Dossier (DM)
 
 app.py solo pasa un diccionario `ctx` con las funciones que ya tiene (IA, lectura de PDF, EUDAMED…), así
@@ -10,6 +12,7 @@ este archivo no depende de app.py y se puede cambiar o actualizar sin tocarlo.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import io
 import re
 import time
@@ -18,7 +21,9 @@ import zipfile
 import pandas as pd
 import streamlit as st
 
+VERSION = "2.0"
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+ZIP_MIME = "application/zip"
 
 
 def _ahora() -> str:
@@ -39,56 +44,136 @@ def _barra(texto_inicial: str):
     return actualizar, cerrar
 
 
+def _firma(df) -> str:
+    """Huella de la tabla: sirve para saber si cambió desde que se corrió la revisión de calidad."""
+    try:
+        return hashlib.md5(df.to_csv(index=False).encode("utf-8")).hexdigest()
+    except Exception:
+        return ""
+
+
+def _entregable(ss, clave: str, firma: str, generar):
+    """Los botones de descarga necesitan los bytes en cada pantalla, y armar los Excel con miles de filas tarda unos segundos:
+    se generan una sola vez y se vuelven a generar solo si cambió lo que los alimenta (`firma`)."""
+    guardado = ss.get("cod_entregables") or {}
+    if clave in guardado and guardado[clave][0] == firma:
+        return guardado[clave][1]
+    datos = generar()
+    guardado[clave] = (firma, datos)
+    ss["cod_entregables"] = guardado
+    return datos
+
+
+def _exp_de_nombre(nombre: str) -> str:
+    """Expediente de 8 dígitos dentro del nombre de un archivo (p. ej. «Adicionar_informacion_20028541_…»)."""
+    m = re.search(r"(?<!\d)(\d{8})(?!\d)", nombre)
+    return m.group(1) if m else ""
+
+
+def _opciones(lista, valores_actuales):
+    """Opciones de una lista desplegable + valores que ya están en la tabla (para que se vean y se puedan corregir)."""
+    extra = sorted({str(v) for v in valores_actuales if str(v).strip() and str(v) not in lista})
+    return [""] + list(lista) + extra
+
+
 # =========================================================================================
-# PESTAÑA 4 — CÓDIGOS UDI-DI Y GMDN
+# ESTÁNDAR SEMÁNTICO — FLUJO GUIADO
 # =========================================================================================
-def render_tab_codigos(ctx: dict):
-    import nexus_codigos as nc
-    import nexus_semantico as ns
+def _poner_tabla(df, limpiar_rev=False):
     ss = st.session_state
-    ss.setdefault("cod_base", None)     # tabla que alimenta el editor
-    ss.setdefault("cod_tabla", None)    # tabla vigente (con lo que editaste)
-    ss.setdefault("cod_ver", 0)
-    ss.setdefault("cod_rev", None)
-    ss.setdefault("cod_msg", "")
-    ss.setdefault("cod_libro", None)
+    ss["cod_tabla"] = df
+    ss["cod_base"] = df
+    ss["cod_ver"] += 1
+    if limpiar_rev:
+        ss["cod_rev"] = None
 
-    st.markdown(
-        "<p style='color:#475569;'>Busca los <b>UDI-DI</b> y los <b>GMDN</b> de las referencias que ya quedaron en el consolidado, "
-        "en bases públicas internacionales, y arma la hoja <b>DATOS DE LAS REFERENCIAS</b> del libro de estándar semántico. "
-        "<b>Regla de oro:</b> nunca se deduce ni se corrige un código — solo entra lo que una fuente o un documento dice, "
-        "y queda anotado de dónde salió.</p>", unsafe_allow_html=True)
 
+def _listas_vigentes():
+    import nexus_invima as ni
+    info = st.session_state.get("cod_plantilla_info") or {}
+    return {**ni.LISTAS_V42, **(info.get("listas") or {})}
+
+
+def _paso_entrada(ctx, ns):
+    ss = st.session_state
     cons = ss.get("rs_consolidado")
-    if not cons or cons[0] is None or cons[0].empty:
-        st.info("Primero construye el consolidado de referencias en la pestaña **3️⃣ Consolidado de referencias**. "
-                "Aquí solo se trabajan referencias respaldadas por resolución o consulta pública.")
-        return
-    df_cons = cons[0]
+    hay_cons = bool(cons and cons[0] is not None and not cons[0].empty)
+    if ss["cod_tabla"] is None and hay_cons:
+        _poner_tabla(ns.tabla_codigos_desde_consolidado(cons[0], ss.get("rs_lista")))
+    st.markdown("##### 📌 0. Referencias de partida")
+    if hay_cons:
+        c1, c2 = st.columns([3, 2])
+        with c1:
+            n_t = 0 if ss["cod_tabla"] is None else len(ss["cod_tabla"])
+            st.caption(f"Consolidado de Registros Sanitarios: **{len(cons[0])}** referencia(s) · tabla de trabajo: **{n_t}** fila(s).")
+        with c2:
+            if st.button("🔄 Actualizar desde el consolidado (conserva lo ya trabajado)", key="cod_btn_recargar", use_container_width=True):
+                _poner_tabla(ns.tabla_codigos_desde_consolidado(cons[0], ss.get("rs_lista"), previa=ss["cod_tabla"]))
+                st.rerun()
+    else:
+        st.caption("No hay un consolidado de Registros Sanitarios en esta sesión. Puedes trabajar desde un Excel de referencias o desde "
+                   "archivos de INVIMA que ya hiciste (más abajo), o armar primero el consolidado en ✅ Registros Sanitarios.")
+    vacia = ss["cod_tabla"] is None or ss["cod_tabla"].empty
+    with st.expander("📄 Cargar referencias desde un Excel, o traer archivos de INVIMA ya diligenciados", expanded=vacia):
+        st.markdown("**Excel o CSV con referencias** — las columnas se reconocen por su nombre, en cualquier orden "
+                    "(Registro, Referencia, Descripción, UDI-DI, Agencia, GMDN, Envase, Contenido, Unidad…).")
+        f = st.file_uploader("Excel (.xlsx) o CSV de referencias", type=["xlsx", "csv"], key="cod_up_refs", help="Si tu archivo es .xls, ábrelo en Excel y guárdalo como .xlsx.")
+        c = st.columns(4)
+        cli = c[0].text_input("Cliente (si el archivo no lo trae)", key="cod_in_cli")
+        reg = c[1].text_input("Registro sanitario", key="cod_in_reg", placeholder="2024DM-0012345")
+        exp = c[2].text_input("Expediente", key="cod_in_exp")
+        fab = c[3].text_input("Fabricante", key="cod_in_fab")
+        if f and st.button("➕ Agregar a la tabla", key="cod_btn_add_excel", use_container_width=True):
+            try:
+                if f.name.lower().endswith(".csv"):
+                    hojas = {"CSV": pd.read_csv(f, dtype=str, keep_default_na=False)}
+                else:
+                    hojas = pd.read_excel(f, dtype=str, sheet_name=None, keep_default_na=False)
+            except Exception as e:
+                st.error(f"No pude abrir «{f.name}»: {e}")
+                hojas = {}
+            elegido = next((d for d in hojas.values() if "Referencia" in ns.detectar_columnas_tabla(d)), None)
+            if hojas and elegido is None:
+                st.error("Ninguna hoja tiene una columna de referencias (p. ej. «Referencia», «Modelo», «Catálogo»).")
+            elif elegido is not None:
+                nuevo, mapa, avisos = ns.tabla_desde_excel(elegido, cli, ns.clave_registro(reg) or reg, exp, fab)
+                _poner_avisos(ss, avisos[:20])          # se muestran junto al resultado (st.warning + st.rerun() los borraba al instante)
+                ss["cod_tabla"], n_new, n_comp = ns.fusionar_tablas(ss["cod_tabla"], nuevo)
+                _poner_tabla(ss["cod_tabla"])
+                ss["cod_msg"] = (f"✅ «{f.name}»: {n_new} referencia(s) agregada(s), {n_comp} completada(s). Columnas reconocidas: "
+                                 + ", ".join(f"{k} ← «{v}»" for k, v in mapa.items()) + ".")
+                st.rerun()
+        st.markdown("---")
+        st.markdown("**Archivos de INVIMA ya diligenciados** (plantilla v4.x o «Adicionar información») — para revisarlos, corregirlos o regenerarlos.")
+        fs = st.file_uploader("Archivos .xlsx de INVIMA", type=["xlsx"], accept_multiple_files=True, key="cod_up_inv")
+        if fs:
+            meta = pd.DataFrame([{"Archivo": x.name, "Cliente": "", "Registro": ns.registro_desde_nombre(x.name),
+                                  "Expediente": _exp_de_nombre(x.name), "Fabricante": ""} for x in fs])
+            st.caption("Los archivos de INVIMA no dicen a qué registro ni cliente pertenecen: confírmalo aquí (se tomó del nombre del archivo cuando se pudo).")
+            meta_ed = st.data_editor(meta, key="cod_meta_inv_" + hashlib.md5("|".join(x.name for x in fs).encode()).hexdigest()[:8],
+                                     hide_index=True, use_container_width=True, disabled=["Archivo"])
+            if st.button("➕ Traer a la tabla", key="cod_btn_add_inv", use_container_width=True):
+                items = [(x.name, x.getvalue(), str(m["Cliente"] or ""), str(m["Registro"] or ""), str(m["Expediente"] or ""), str(m["Fabricante"] or ""))
+                         for x, (_, m) in zip(fs, meta_ed.iterrows())]
+                nuevo, avisos = ns.tabla_desde_archivos_invima(items)
+                _poner_avisos(ss, list(avisos))
+                if nuevo.empty:
+                    st.error("No se pudo leer ninguna referencia de los archivos.")
+                else:
+                    ss["cod_tabla"], n_new, n_comp = ns.fusionar_tablas(ss["cod_tabla"], nuevo)
+                    _poner_tabla(ss["cod_tabla"])
+                    ss["cod_msg"] = f"✅ Archivos INVIMA: {n_new} referencia(s) agregada(s), {n_comp} completada(s)."
+                    st.rerun()
 
-    # ---------- 1. cargar / actualizar la tabla desde el consolidado
-    if ss["cod_tabla"] is None:
-        ss["cod_tabla"] = ns.tabla_codigos_desde_consolidado(df_cons, ss.get("rs_lista"))
-        ss["cod_base"] = ss["cod_tabla"]
-        ss["cod_ver"] += 1
-    c1, c2 = st.columns([3, 2])
-    with c1:
-        st.caption(f"Consolidado: **{len(df_cons)}** referencia(s) · tabla de trabajo: **{len(ss['cod_tabla'])}** fila(s).")
-    with c2:
-        if st.button("🔄 Actualizar desde el consolidado (conserva lo ya trabajado)", key="cod_btn_recargar", use_container_width=True):
-            ss["cod_tabla"] = ns.tabla_codigos_desde_consolidado(df_cons, ss.get("rs_lista"), previa=ss["cod_tabla"])
-            ss["cod_base"] = ss["cod_tabla"]
-            ss["cod_ver"] += 1
-            st.rerun()
 
-    def _poner_tabla(df, limpiar_rev=False):
-        ss["cod_tabla"] = df
-        ss["cod_base"] = df
-        ss["cod_ver"] += 1
-        if limpiar_rev:
-            ss["cod_rev"] = None
+def _poner_avisos(ss, lista):
+    """Guarda los avisos de la acción que acaba de correr para mostrarlos junto a su mensaje (un st.warning seguido de st.rerun() se borraba al instante)."""
+    ss["cod_avisos"] = list(lista or [])
+    ss["cod_avisos_msg"] = None
 
-    # ---------- 2. búsqueda en bases
+
+def _paso_buscar(ctx, ns, nc):
+    ss = st.session_state
     st.markdown("##### 🔎 1. Buscar en bases internacionales")
     tabla = ss["cod_tabla"]
     clientes = sorted({c for c in tabla["Cliente"].tolist() if c.strip()})
@@ -104,21 +189,19 @@ def render_tab_codigos(ctx: dict):
                                 help="Base UDI de China. Busca por modelo/especificación o número de catálogo. Más lenta (1 consulta cada ~2 s).")
         hay_eud = bool(ctx.get("eudamed_fn"))
         usar_eud = f3.checkbox("UE · EUDAMED", value=False, key="cod_src_eud", disabled=not hay_eud,
-                               help="Lenta: abre Chromium y consulta referencia por referencia (la misma que usas en Extracción Masiva)."
+                               help="Lenta: abre Chromium y consulta referencia por referencia (la misma de la pestaña Extracción masiva)."
                                if hay_eud else "No disponible en esta sesión.")
     st.caption("Se llena solo lo que coincide con la MISMA referencia y una empresa afín al fabricante del registro (confianza ALTA). "
                "Todo lo demás queda en la lista de candidatos para que tú decidas.")
     sin_fab = int((tabla["Fabricante"].str.strip() == "").sum())
     if sin_fab:
-        st.info(f"ℹ️ {sin_fab} fila(s) no tienen **fabricante** (sale de la columna «Razon Social fabricante» de la pestaña 1; también puedes "
-                "escribirlo en la tabla de trabajo de abajo). Sin fabricante no se llena nada automáticamente: los resultados quedan como "
-                "candidatos para que tú decidas.")
+        st.info(f"ℹ️ {sin_fab} fila(s) no tienen **fabricante** (sale de la columna «Razon Social fabricante» de Registros Sanitarios, o escríbelo en la "
+                "tabla de trabajo de abajo). Sin fabricante no se llena nada automáticamente: los resultados quedan como candidatos para que tú decidas.")
 
     if st.button("🚀 Buscar códigos", key="cod_btn_buscar", type="primary", use_container_width=True):
         df = ss["cod_tabla"].copy()
         if alcance.startswith("Solo cliente: "):
-            cli = alcance.replace("Solo cliente: ", "", 1)
-            mask = df["Cliente"] == cli
+            mask = df["Cliente"] == alcance.replace("Solo cliente: ", "", 1)
         else:
             mask = pd.Series(True, index=df.index)
         sub = df[mask]
@@ -131,7 +214,6 @@ def render_tab_codigos(ctx: dict):
             fuentes_ext = {}
             if usar_eud and ctx.get("eudamed_fn"):
                 fuentes_ext["UE · EUDAMED"] = ctx["eudamed_fn"]
-            key_fda = None
             try:
                 key_fda = str(st.secrets.get("openfda_api_key", "")).strip() or None
             except Exception:
@@ -141,8 +223,8 @@ def render_tab_codigos(ctx: dict):
                     sub, usar_fda=usar_fda, usar_nmpa=usar_nmpa, fuentes_externas=fuentes_ext or None,
                     openfda_api_key=key_fda, progreso=lambda a, b: upd(a, b))
             cerrar()
+            _poner_avisos(ss, nc.tomar_avisos())  # p. ej. llave de openFDA inválida: se muestran junto al resultado
             df.loc[sub_nuevo.index, sub_nuevo.columns] = sub_nuevo
-            # los índices de la tabla de revisión son los de `df`, no los del subconjunto: ya vienen globales
             ss["cod_rev"] = df_rev if not df_rev.empty else None
             _poner_tabla(df)
             ss["cod_msg"] = (f"✅ Se llenaron **{resumen['auto']}** código(s) con confianza ALTA · "
@@ -156,64 +238,74 @@ def render_tab_codigos(ctx: dict):
                 except Exception:
                     pass
             st.rerun()
+    if ss.get("cod_avisos"):
+        if ss.get("cod_avisos_msg") is None:            # primera vez que se muestran: quedan atados al mensaje de esta acción
+            ss["cod_avisos_msg"] = ss.get("cod_msg", "")
+        if ss["cod_avisos_msg"] == ss.get("cod_msg", ""):   # otra acción cambió el mensaje → los avisos viejos ya no se muestran
+            for _aviso in ss["cod_avisos"]:
+                st.warning("⚠️ " + _aviso)
     if ss.get("cod_msg"):
         st.success(ss["cod_msg"])
         st.caption("«Sin resultados» NO significa que el código no exista: una base solo conoce lo que se registró en ella "
                    "(p. ej. un producto europeo suele estar en EUDAMED y no en la base de EE. UU.).")
 
-    # ---------- 3. candidatos para revisar
-    rev = ss.get("cod_rev")
-    if rev is not None and not rev.empty:
-        with st.expander(f"👀 Candidatos para revisar ({len(rev)} opciones)", expanded=True):
-            st.caption("Marca **Usar** en el candidato correcto (uno por referencia) y aplica. Revisa «Empresa en la fuente» y «Coincidencia»: "
-                       "una referencia numérica corta puede existir en muchas empresas.")
-            rev_ed = st.data_editor(
-                rev, key=f"cod_rev_editor_{len(rev)}", hide_index=True, use_container_width=True, height=min(420, 38 + 35 * len(rev)),
-                disabled=[c for c in rev.columns if c != "Usar"],
-                column_config={"Usar": st.column_config.CheckboxColumn("Usar"), "fila": None,
-                               "Enlace": st.column_config.LinkColumn("Verificar", display_text="abrir")})
-            cA, cB = st.columns(2)
-            sobre = cB.checkbox("Reemplazar si la fila ya tiene UDI-DI", value=False, key="cod_sobre")
-            if cA.button("✔️ Aplicar los marcados", key="cod_btn_aplicar", use_container_width=True):
-                df2, n, avisos = ns.aplicar_candidatos_marcados(ss["cod_tabla"], rev_ed, sobrescribir=sobre)
-                for a in avisos:
-                    st.warning(a)
-                if n:
-                    usados = set(rev_ed[rev_ed["Usar"] == True]["fila"].astype(int))  # noqa: E712
-                    ss["cod_rev"] = rev_ed[~rev_ed["fila"].astype(int).isin(usados)].assign(Usar=False)
-                    if ss["cod_rev"].empty:
-                        ss["cod_rev"] = None
-                    _poner_tabla(df2)
-                    ss["cod_msg"] = f"✅ Se aplicaron {n} candidato(s) elegidos por ti."
-                    st.rerun()
-                elif not avisos:
-                    st.info("No marcaste ningún candidato.")
 
-    # ---------- 4. códigos que ya trae el cliente / el fabricante
+def _paso_candidatos(ns):
+    ss = st.session_state
+    rev = ss.get("cod_rev")
+    if rev is None or rev.empty:
+        return
+    with st.expander(f"👀 Candidatos para revisar ({len(rev)} opciones)", expanded=True):
+        st.caption("Marca **Usar** en el candidato correcto (uno por referencia) y aplica. Revisa «Empresa en la fuente» y «Coincidencia»: "
+                   "una referencia numérica corta puede existir en muchas empresas.")
+        rev_ed = st.data_editor(
+            rev, key=f"cod_rev_editor_{len(rev)}", hide_index=True, use_container_width=True, height=min(420, 38 + 35 * len(rev)),
+            disabled=[c for c in rev.columns if c != "Usar"],
+            column_config={"Usar": st.column_config.CheckboxColumn("Usar"), "fila": None,
+                           "Enlace": st.column_config.LinkColumn("Verificar", display_text="abrir")})
+        cA, cB = st.columns(2)
+        sobre = cB.checkbox("Reemplazar si la fila ya tiene UDI-DI", value=False, key="cod_sobre")
+        if cA.button("✔️ Aplicar los marcados", key="cod_btn_aplicar", use_container_width=True):
+            df2, n, avisos = ns.aplicar_candidatos_marcados(ss["cod_tabla"], rev_ed, sobrescribir=sobre)
+            _poner_avisos(ss, list(avisos))
+            if n:
+                usados = set(rev_ed[rev_ed["Usar"] == True]["fila"].astype(int))  # noqa: E712
+                ss["cod_rev"] = rev_ed[~rev_ed["fila"].astype(int).isin(usados)].assign(Usar=False)
+                if ss["cod_rev"].empty:
+                    ss["cod_rev"] = None
+                _poner_tabla(df2)
+                ss["cod_msg"] = f"✅ Se aplicaron {n} candidato(s) elegidos por ti."
+                st.rerun()
+            elif not avisos:
+                st.info("No marcaste ningún candidato.")
+
+
+def _paso_codigos_existentes(ctx, ns):
+    ss = st.session_state
     with st.expander("📎 Usar códigos que ya tengo (Excel del cliente o documentos del fabricante)", expanded=False):
         st.caption("Sirve para el libro de «faltantes» que te devuelve el cliente ya completado, o para catálogos/listas UDI del fabricante. "
                    "Lo que entre aquí también se puede **verificar** contra las bases (paso 3).")
-        subs = st.file_uploader("Excel/CSV del cliente", type=["xlsx", "xls", "csv"], accept_multiple_files=True, key="cod_up_excel")
+        subs = st.file_uploader("Excel/CSV del cliente", type=["xlsx", "csv"], accept_multiple_files=True, key="cod_up_excel")
         if subs and st.button("📥 Leer códigos de los archivos", key="cod_btn_leer_excel", use_container_width=True):
-            total_n, df_t = 0, ss["cod_tabla"].copy()
+            total_n, df_t, av_all, usadas = 0, ss["cod_tabla"].copy(), [], []
             for f in subs:
                 try:
                     raw = pd.read_csv(f, dtype=object) if f.name.lower().endswith(".csv") else pd.read_excel(f, dtype=object)
                 except Exception as e:
-                    st.warning(f"No pude abrir «{f.name}»: {e}")
+                    av_all.append(f"No pude abrir «{f.name}»: {e}")
                     continue
                 cols = ns.detectar_columnas_codigos(raw)
                 if not cols["ref"] or not cols["di"]:
-                    st.warning(f"«{f.name}»: no encontré columnas de referencia y de UDI-DI (encabezados: {', '.join(map(str, raw.columns))[:150]}).")
+                    av_all.append(f"«{f.name}»: no encontré columnas de referencia y de UDI-DI (encabezados: {', '.join(map(str, raw.columns))[:150]}).")
                     continue
                 enc, avisos = ns.codigos_desde_tabla(raw, cols["ref"], cols["di"], cols["agencia"], cols["gmdn"], f.name)
-                for a in avisos[:15]:
-                    st.warning(f"{f.name} · {a}")
+                av_all.extend(f"{f.name} · {a}" for a in avisos[:15])
                 df_t, n = ns.aplicar_codigos_de_documentos(df_t, enc)
                 total_n += n
-                st.write(f"«{f.name}»: columnas usadas → referencia: **{cols['ref']}**, UDI-DI: **{cols['di']}**; códigos aplicados: **{n}**.")
+                usadas.append(f"«{f.name}»: referencia ← «{cols['ref']}», UDI-DI ← «{cols['di']}» ({n} aplicados)")
             _poner_tabla(df_t)
-            ss["cod_msg"] = f"✅ Se aplicaron {total_n} código(s) desde los archivos del cliente."
+            _poner_avisos(ss, av_all)
+            ss["cod_msg"] = f"✅ Se aplicaron {total_n} código(s) desde los archivos del cliente. " + " · ".join(usadas)
             st.rerun()
         if ctx.get("buscar_en_documento"):
             st.markdown("**Catálogos / dossier técnico del fabricante (PDF)** — la IA localiza cada referencia y copia el código que esté junto a ella.")
@@ -224,7 +316,7 @@ def render_tab_codigos(ctx: dict):
                 if not refs:
                     st.info("Todas las referencias ya tienen UDI-DI.")
                 else:
-                    encontrados, estado = {}, st.empty()
+                    encontrados, estado, av_pdf = {}, st.empty(), []
                     for k, f in enumerate(pdfs):
                         estado.info(f"⏳ Leyendo {k + 1}/{len(pdfs)}: {f.name}")
                         try:
@@ -232,41 +324,179 @@ def render_tab_codigos(ctx: dict):
                             txt = ctx["extraer_texto_pdf"](b)
                             pdf_b = b if (len(txt) < 200 or not ctx["texto_confiable"](txt)) else None
                             res_doc, adv = ctx["buscar_en_documento"](txt, refs, pdf_bytes=pdf_b)
-                            for a in adv:
-                                st.warning(f"«{f.name}»: {a}")
+                            av_pdf.extend(f"«{f.name}»: {a}" for a in adv)
                             for r in res_doc:
                                 ref, cod = str(r.get("referencia", "")).strip(), str(r.get("codigo_udi_di", "")).strip()
                                 if ref and r.get("encontrado") and cod and ref not in encontrados:
                                     encontrados[ref] = {"Codigo_UDI_DI": cod, "Agencia_Emisora": str(r.get("agencia_emisora", "")).strip(),
                                                         "Documento_Fuente": f.name}
                         except Exception as e:
-                            st.warning(f"No pude procesar «{f.name}»: {e}")
+                            av_pdf.append(f"No pude procesar «{f.name}»: {e}")
                         time.sleep(1.0)
                     estado.empty()
                     df_t, n = ns.aplicar_codigos_de_documentos(ss["cod_tabla"], encontrados)
+                    _poner_avisos(ss, av_pdf)
                     _poner_tabla(df_t)
                     ss["cod_msg"] = f"✅ Se tomaron {n} código(s) de los PDF (cada uno con su documento de origen)."
                     st.rerun()
 
-    # ---------- 5. tabla de trabajo
-    st.markdown("##### 🧾 2. Tabla de trabajo")
-    st.caption("Puedes escribir o corregir **UDI-DI, Agencia, GMDN, Envase, Contenido y Unidad** a mano. "
-               "Si una referencia no tiene código válido, déjala vacía: aparecerá en «faltantes».")
-    base = ss["cod_base"]
-    ed = st.data_editor(
-        base, key=f"cod_editor_{ss['cod_ver']}", hide_index=True, use_container_width=True, num_rows="fixed", height=480,
-        disabled=["Cliente", "Expediente", "Registro", "Riesgo", "Referencia", "Descripcion", "Origen del código", "Confianza",
-                  "Verificación", "Alertas", "Enlace", "Estado GMDN"],
-        column_config={"Enlace": st.column_config.LinkColumn("Verificar", display_text="abrir"),
-                       "UDI-DI": st.column_config.TextColumn("UDI-DI", help="Se guarda como texto (no pierde ceros)."),
-                       "GMDN": st.column_config.TextColumn("GMDN")})
+
+_COLS_PRINCIPAL = ["Cliente", "Registro", "Referencia", "Descripcion", "Fabricante", "UDI-DI", "Agencia", "GMDN", "Estado GMDN",
+                   "Origen del código", "Confianza", "Verificación", "Alertas", "Enlace", "Observación"]
+_EDIT_PRINCIPAL = ["Descripcion", "Fabricante", "UDI-DI", "Agencia", "GMDN", "Origen del código", "Observación"]
+_COLS_ATRIB = ["Registro", "Referencia", "ENVASE", "CONTENIDO", "UNIDAD DE MEDIDA", "UDI-DI alterno 1", "Agencia alterno 1",
+               "UDI-DI alterno 2", "Agencia alterno 2", "UDI-DI alterno 3", "Agencia alterno 3", "Cond. almacenamiento",
+               "Cond. empaque", "Descripción unidad mínima", "Catálogo unidad mínima", "Otra ¿cuál?"]
+_EDIT_ATRIB = _COLS_ATRIB[2:]
+
+
+def fusionar_ediciones(base, ed1, ed2):
+    """Une lo que el usuario editó en las dos tablas (principal y atributos) con la tabla de trabajo.
+    Si cambia un UDI-DI a mano, la verificación anterior deja de valer; si cambia un GMDN, su estado queda «sin verificar»."""
+    ed = base.copy()
+    for c in _EDIT_PRINCIPAL:
+        ed[c] = ed1[c]
+    for c in _EDIT_ATRIB:
+        ed[c] = ed2[c]
     ed = ed.fillna("").astype(str)
     for i in ed.index:
-        if i in base.index and ed.at[i, "UDI-DI"].strip() != str(base.at[i, "UDI-DI"]).strip() and ed.at[i, "UDI-DI"].strip():
-            ed.at[i, "Origen del código"], ed.at[i, "Confianza"] = "Ingresado a mano", "MANUAL"
+        if i in base.index and ed.at[i, "UDI-DI"].strip() != str(base.at[i, "UDI-DI"]).strip():
+            if ed.at[i, "UDI-DI"].strip():
+                ed.at[i, "Origen del código"], ed.at[i, "Confianza"] = "Ingresado a mano", "MANUAL"
+            ed.at[i, "Verificación"] = ""          # el código cambió: la verificación anterior ya no vale
         if i in base.index and ed.at[i, "GMDN"].strip() != str(base.at[i, "GMDN"]).strip():
             ed.at[i, "Estado GMDN"] = "(sin verificar)" if ed.at[i, "GMDN"].strip() else ""
+    return ed
+
+
+def _panel_vocabulario(ns, tabla, listas):
+    """Valores que no están en las listas de INVIMA (p. ej. «Caja», «Unidades», «Empaque(s)»): se corrigen por valor, no fila por fila."""
+    ss = st.session_state
+    cc = st.column_config
+    pend = ns.vocabulario_pendiente(tabla, listas)
+    if pend.empty:
+        return
+    total = int(pend["Filas"].sum())
+    with st.expander(f"🔤 Corregir vocabulario: {len(pend)} valor(es) distinto(s) que INVIMA no acepta ({total} celdas)", expanded=True):
+        st.caption("INVIMA solo acepta los valores exactos de sus listas desplegables. Aquí corriges **cada valor una sola vez** y se cambia en todas las filas. "
+                   "Las equivalencias «seguras» solo cambian plural, mayúsculas o tildes (p. ej. «Caja» → «Caja(s)»); el resto lo decides tú.")
+        seg = pend[pend["Segura"]]
+        if not seg.empty and st.button(f"✅ Aplicar las {len(seg)} equivalencias seguras ({int(seg['Filas'].sum())} celdas)", key="cod_btn_vocab_seguras",
+                                       use_container_width=True):
+            df2, n = ns.aplicar_reemplazos_vocabulario(ss["cod_tabla"], [(r["Campo"], r["Valor actual"], r["Sugerencia"]) for _, r in seg.iterrows()])
+            _poner_tabla(df2)
+            ss["cod_msg"] = f"✅ Se corrigieron {n} celda(s) con equivalencias seguras."
+            st.rerun()
+        resto = pend[~pend["Segura"]]
+        elegidos = []
+        for campo, g in resto.groupby("Campo", sort=False):
+            clave = g["clave"].iloc[0]
+            st.markdown(f"**{campo}** — elige el valor oficial para cada uno:")
+            vista = g[["Valor actual", "Filas", "Sugerencia"]].rename(columns={"Sugerencia": "Parecido (revisar)"}).assign(**{"Reemplazar por": ""}).reset_index(drop=True)
+            ed_v = st.data_editor(vista, key=f"cod_vocab_{clave}_{ss['cod_ver']}", hide_index=True, use_container_width=True,
+                                  disabled=["Valor actual", "Filas", "Parecido (revisar)"],
+                                  column_config={"Reemplazar por": cc.SelectboxColumn("Reemplazar por", options=[""] + list(listas.get(clave, [])))})
+            elegidos += [(campo, r["Valor actual"], r["Reemplazar por"]) for _, r in ed_v.iterrows() if str(r["Reemplazar por"] or "").strip()]
+        if len(resto) and st.button(f"✔️ Aplicar los {len(elegidos)} reemplazo(s) elegidos", key="cod_btn_vocab_elegidos", use_container_width=True,
+                                    disabled=not elegidos):
+            df2, n = ns.aplicar_reemplazos_vocabulario(ss["cod_tabla"], elegidos)
+            _poner_tabla(df2)
+            ss["cod_msg"] = f"✅ Se corrigieron {n} celda(s) con los reemplazos que elegiste."
+            st.rerun()
+
+
+def _paso_tabla(ctx, ns):
+    import nexus_invima as ni
+    ss = st.session_state
+    listas = _listas_vigentes()
+    st.markdown("##### 🧾 2. Tabla de trabajo")
+    st.caption("Puedes escribir o corregir **descripción, fabricante, UDI-DI, agencia y GMDN** a mano. "
+               "Si una referencia no tiene código válido, déjala vacía: aparecerá en «faltantes». Los demás datos de la plantilla de INVIMA "
+               "(presentación comercial, códigos alternos, unidad mínima) están en el cuadro de abajo.")
+    base = ss["cod_base"]
+    cc = st.column_config
+    ed1 = st.data_editor(
+        base[_COLS_PRINCIPAL], key=f"cod_editor_{ss['cod_ver']}", hide_index=True, use_container_width=True, num_rows="fixed", height=440,
+        disabled=[c for c in _COLS_PRINCIPAL if c not in _EDIT_PRINCIPAL],
+        column_config={"Enlace": cc.LinkColumn("Verificar", display_text="abrir"),
+                       "UDI-DI": cc.TextColumn("UDI-DI", help="Se guarda como texto (no pierde ceros)."),
+                       "GMDN": cc.TextColumn("GMDN"),
+                       "Origen del código": cc.TextColumn("Origen del código", help="De dónde salió el código. Si lo confirmaste con la etiqueta o un documento del fabricante, "
+                                                                                     "escribe «Documento del fabricante: …»."),
+                       "Agencia": cc.SelectboxColumn("Agencia", options=_opciones(listas.get("ag", ni.AGENCIAS), base["Agencia"]))})
+
+    sin_ag = ns.filas_sin_agencia(ss["cod_tabla"])
+    if sin_ag:
+        if st.button(f"🏷️ Completar la «Agencia» de {len(sin_ag)} fila(s) según el formato del código", key="cod_btn_agencia",
+                     help="GS1 = solo dígitos (8, 12, 13 o 14); HIBCC = empieza con «+»; ICCBBA = empieza con «=» o «&». Solo llena celdas vacías, no toca el código "
+                          "y deja un aviso para que lo confirmes con el documento del fabricante."):
+            df2, n = ns.completar_agencia_por_formato(ss["cod_tabla"])
+            _poner_tabla(df2)
+            ss["cod_msg"] = f"✅ Se completó la agencia de {n} fila(s) según el formato del código (queda un aviso en «Alertas» para confirmarla)."
+            st.rerun()
+
+    # ---------- atributos de la plantilla INVIMA
+    with st.expander("🧾 Atributos de la plantilla de INVIMA: presentación comercial, códigos alternos, unidad mínima de consumo", expanded=False):
+        st.caption("Estos datos salen tal cual en la hoja «Atributos». **Empaque, unidad y catálogo son listas de INVIMA**: el valor debe ser exactamente uno de la lista.")
+        reg_op = ["Todos los registros"] + sorted({r for r in base["Registro"].tolist() if r.strip()})
+        a1, a2, a3, a4, a5 = st.columns([1.2, 1.2, 1, 1.4, 1.2])
+        v_emp = a1.selectbox("Empaque", [""] + list(listas.get("empaque", ni.CONTENEDORES)), key="cod_ap_emp")
+        v_con = a2.text_input("Contenido", key="cod_ap_con", placeholder="1")
+        v_uni = a3.selectbox("Unidad de medida", [""] + list(listas.get("unidad", ni.UNIDADES_MEDIDA)), key="cod_ap_uni")
+        v_cat = a4.selectbox("Catálogo unidad mínima", [""] + list(listas.get("catalogo", ni.CATALOGO)), key="cod_ap_cat")
+        v_reg = a5.selectbox("Aplicar a", reg_op, key="cod_ap_reg")
+        if st.button("✍️ Aplicar a las celdas vacías", key="cod_btn_aplicar_valores", use_container_width=True,
+                     help="Solo llena celdas que estén vacías; nunca pisa lo que ya escribiste. Lo decides tú: la app no supone la presentación comercial."):
+            mask = None if v_reg.startswith("Todos") else (base["Registro"] == v_reg)
+            vals = {"ENVASE": v_emp, "CONTENIDO": v_con.strip(), "UNIDAD DE MEDIDA": v_uni, "Catálogo unidad mínima": v_cat}
+            df2, n = ns.aplicar_a_vacios(ss["cod_tabla"], vals, mask)
+            if n:
+                _poner_tabla(df2)
+                ss["cod_msg"] = f"✅ Se llenaron {n} celda(s) vacía(s) con los valores que elegiste."
+                st.rerun()
+            else:
+                st.info("No hay celdas vacías por llenar con esos valores (o no elegiste ninguno).")
+        g1, g2 = st.columns([3, 2])
+        with g1:
+            up_g = st.file_uploader("Mi lista de códigos GMDN (Excel con código, nombre, definición y estado) — opcional",
+                                    type=["xlsx"], key="cod_up_gmdn",
+                                    help="Ejemplo: «Codigos y definiciones GMDN.xlsx». Solo se usa en esta sesión (no se guarda). Permite validar que el código "
+                                         "exista y esté activo, y completar la descripción de unidad mínima con la definición en español.")
+            if up_g is not None and ss.get("gmdn_ref_nombre") != up_g.name:
+                try:
+                    ss["gmdn_ref"] = ns.cargar_lista_gmdn(up_g.getvalue())
+                    ss["gmdn_ref_nombre"] = up_g.name
+                except Exception as e:
+                    st.error(f"No pude leer la lista GMDN: {e}")
+            if ss.get("gmdn_ref"):
+                st.caption(f"✅ Lista GMDN cargada: **{len(ss['gmdn_ref'])}** códigos ({ss.get('gmdn_ref_nombre', '')}).")
+        with g2:
+            st.write("")
+            if st.button("🧬 Completar con mi lista GMDN", key="cod_btn_gmdn_desc", use_container_width=True, disabled=not ss.get("gmdn_ref"),
+                         help="Pone la definición GMDN en «Descripción unidad mínima» (solo si está vacía) y el estado del código."):
+                df2, n = ns.completar_desc_min(ss["cod_tabla"], ss["gmdn_ref"])
+                df2, n2 = ns.estado_gmdn_desde_lista(df2, ss["gmdn_ref"])
+                _poner_tabla(df2)
+                ss["cod_msg"] = f"✅ {n} descripción(es) de unidad mínima completadas y {n2} estado(s) GMDN actualizados desde tu lista."
+                st.rerun()
+        ed2 = st.data_editor(
+            base[_COLS_ATRIB], key=f"cod_editor_atrib_{ss['cod_ver']}", hide_index=True, use_container_width=True, num_rows="fixed", height=360,
+            disabled=["Registro", "Referencia"],
+            column_config={
+                "ENVASE": cc.SelectboxColumn("Empaque", options=_opciones(listas.get("empaque", ni.CONTENEDORES), base["ENVASE"])),
+                "UNIDAD DE MEDIDA": cc.SelectboxColumn("Unidad de medida", options=_opciones(listas.get("unidad", ni.UNIDADES_MEDIDA), base["UNIDAD DE MEDIDA"])),
+                "CONTENIDO": cc.TextColumn("Contenido"),
+                "Agencia alterno 1": cc.SelectboxColumn(options=_opciones(listas.get("ag1", ni.AGENCIAS), base["Agencia alterno 1"])),
+                "Agencia alterno 2": cc.SelectboxColumn(options=_opciones(listas.get("ag2", ni.AGENCIAS), base["Agencia alterno 2"])),
+                "Agencia alterno 3": cc.SelectboxColumn(options=_opciones(listas.get("ag3", ni.AGENCIAS), base["Agencia alterno 3"])),
+                "Cond. empaque": cc.SelectboxColumn("Cond. empaque", options=_opciones(listas.get("cond_emp", ni.COND_EMPAQUE), base["Cond. empaque"])),
+                "Catálogo unidad mínima": cc.SelectboxColumn("Catálogo unidad mínima", options=_opciones(listas.get("catalogo", ni.CATALOGO), base["Catálogo unidad mínima"])),
+                "UDI-DI alterno 1": cc.TextColumn(), "UDI-DI alterno 2": cc.TextColumn(), "UDI-DI alterno 3": cc.TextColumn(),
+            })
+
+    ed = fusionar_ediciones(base, ed1, ed2)
     ss["cod_tabla"] = ed
+    _panel_vocabulario(ns, ed, listas)
     m = ns.resumen_cobertura(ed)
     if not m.empty:
         t_ref, t_di, t_gm = int(m["Referencias"].sum()), int(m["Con UDI-DI"].sum()), int(m["Con GMDN"].sum())
@@ -278,7 +508,9 @@ def render_tab_codigos(ctx: dict):
         with st.expander("Cobertura por registro"):
             st.dataframe(m, hide_index=True, use_container_width=True)
 
-    # ---------- 6. verificación cruzada
+
+def _paso_verificar(ns):
+    ss = st.session_state
     st.markdown("##### 🛡️ 3. Verificar los códigos que ya tengo")
     st.caption("Cruza cada UDI-DI con GUDID (FDA) y NMPA (China): confirma que existe **y que pertenece a esa misma referencia**, "
                "avisa si el dígito de control GS1 no cuadra y si se repite dentro de un mismo registro. No cambia ningún código.")
@@ -291,18 +523,158 @@ def render_tab_codigos(ctx: dict):
             upd, cerrar = _barra("Verificando…")
             with st.spinner("Contrastando con las bases…"):
                 df_v, n = ns.verificar_codigos_tabla(ss["cod_tabla"], progreso=lambda a, b: upd(a, b),
-                                               usar_nmpa=True if ver_nmpa else "auto")
+                                                     usar_nmpa=True if ver_nmpa else "auto")
             cerrar()
             _poner_tabla(df_v)
             ss["cod_msg"] = f"✅ Se verificaron {n} código(s). Revisa la columna «Verificación» y «Alertas»."
             st.rerun()
 
-    # ---------- 7. descargas
-    st.markdown("##### 📥 4. Entregables")
-    d1, d2, d3 = st.columns(3)
+
+def _paso_calidad():
+    import nexus_calidad as nq
+    ss = st.session_state
+    st.markdown("##### 🧪 4. Control de calidad — equipo de revisores")
+    vacios = nq.campos_vacios(ss["cod_tabla"])
+    if not vacios.empty:
+        with st.expander(f"📋 Campos obligatorios vacíos ({len(vacios)} campo(s)): qué completar de golpe", expanded=False):
+            st.dataframe(vacios, hide_index=True, use_container_width=True)
+            st.caption("Usa el cuadro «Atributos de la plantilla» (aplicar a las celdas vacías) para empaque, contenido, unidad y catálogo; "
+                       "la descripción de unidad mínima sale de tu lista GMDN; el GMDN y el UDI-DI salen de la búsqueda o los escribes tú.")
+    st.caption("Siete revisores independientes miran la tabla desde ángulos distintos antes de que algo salga hacia INVIMA: "
+               + " · ".join(n for _, n, _ in nq.AGENTES) + ". Ninguno cambia un código; solo avisan.")
+    if st.button("🧪 Ejecutar el equipo de revisores", key="cod_btn_qc", use_container_width=True, type="primary"):
+        with st.spinner("Los revisores están trabajando…"):
+            ss["cod_h"] = nq.revisar_tabla(ss["cod_tabla"], listas=_listas_vigentes(), gmdn_ref=ss.get("gmdn_ref") or None)
+            ss["cod_h_firma"] = _firma(ss["cod_tabla"])
+    h = ss.get("cod_h")
+    if h is None:
+        st.info("Todavía no se ha ejecutado la revisión. Se corre sola al generar los archivos, pero conviene verla antes.")
+        return
+    if ss.get("cod_h_firma") != _firma(ss["cod_tabla"]):
+        st.warning("La tabla cambió después de la última revisión: vuelve a ejecutarla para ver el estado real.")
+    equipo = nq.conteo_por_agente(h)
+    resumen = nq.resumen_por_registro(ss["cod_tabla"], h)
+    n_err = int(equipo["Errores"].sum())
+    n_adv = int(equipo["Advertencias"].sum())
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Registros listos", f"{int((resumen['Estado'].str.startswith('✅')).sum())} / {len(resumen)}")
+    k2.metric("Errores", n_err)
+    k3.metric("Advertencias", n_adv)
+    k4.metric("Informativos", int(equipo["Info"].sum()))
+    st.dataframe(equipo[["Agente", "Semáforo", "Errores", "Advertencias", "Info", "Qué revisa"]], hide_index=True, use_container_width=True)
+    st.dataframe(resumen, hide_index=True, use_container_width=True)
+    if h.empty:
+        st.success("✅ Ningún revisor encontró nada que corregir.")
+        return
+    with st.expander(f"📋 Hallazgos ({len(h)})", expanded=n_err > 0):
+        f1, f2, f3 = st.columns(3)
+        sev = f1.multiselect("Gravedad", ["⛔ ERROR", "⚠️ ADVERTENCIA", "ℹ️ INFO"], default=["⛔ ERROR", "⚠️ ADVERTENCIA"], key="cod_f_sev")
+        ags = f2.multiselect("Revisor", sorted(h["Agente"].unique()), default=[], key="cod_f_ag")
+        regs = f3.multiselect("Registro", sorted(h["Registro"].unique()), default=[], key="cod_f_reg")
+        v = h[h["Severidad"].isin(sev)]
+        if ags:
+            v = v[v["Agente"].isin(ags)]
+        if regs:
+            v = v[v["Registro"].isin(regs)]
+        st.dataframe(v.drop(columns=["fila"]), hide_index=True, use_container_width=True, height=min(520, 40 + 36 * max(len(v), 1)))
+        st.caption("Se ordenan por gravedad. «Qué hacer» dice cómo corregirlo; los códigos nunca se corrigen solos.")
+
+
+def _paso_entregables(ctx, ns, nc):
+    import nexus_calidad as nq
+    import nexus_invima as ni
+    ss = st.session_state
+    clientes = sorted({c for c in ss["cod_tabla"]["Cliente"].tolist() if c.strip()})
+    st.markdown("##### 📥 5. Entregables")
+    with st.container(border=True):
+        st.markdown("**📦 Archivos para INVIMA — plantilla de atributos, uno por registro sanitario**")
+        modo = st.radio("Plantilla a usar", ["Base incluida (equivalente a la v4.2)", "La oficial que descargué de INVIMA (recomendado si cambió)"],
+                        key="cod_pl_modo", horizontal=True)
+        plantilla = None
+        if modo.startswith("La oficial"):
+            up = st.file_uploader("Plantilla .xlsx de INVIMA (en blanco o con ejemplos: se borran los datos que traiga)", type=["xlsx"], key="cod_up_plantilla")
+            if up is not None:
+                info = ni.analizar_plantilla(up.getvalue())
+                if info["ok"]:
+                    plantilla = up.getvalue()
+                    ss["cod_plantilla_info"] = info
+                    st.success(f"✅ Plantilla reconocida: hoja «{info['hoja']}», encabezados en la fila {info['fila_encabezado']}, cabe hasta "
+                               f"{info['ultima_fila'] - info['primera_fila'] + 1} filas; listas desplegables leídas: "
+                               + (", ".join(ni.ENCABEZADO[c] for c in info["listas"]) or "ninguna") + ".")
+                    for a in info["avisos"]:
+                        st.warning(a)
+                    if info.get("especifica"):
+                        esp = info["especifica"]
+                        st.info(f"📌 Esta plantilla es de un expediente específico («Adicionar información»): **expediente {esp['expediente'] or '—'}**, "
+                                f"**registro {esp['registro'] or '—'}**. Solo se llenará el registro que le corresponde; los demás necesitan su propia plantilla de INVIMA. "
+                                f"El título de la hoja dice: «{info['titulo'][:220]}» — verifica que siga siendo correcto para las filas que vas a enviar.")
+                else:
+                    ss["cod_plantilla_info"] = None
+                    for e in info["errores"]:
+                        st.error(e)
+            else:
+                ss["cod_plantilla_info"] = None
+                st.info("Sube la plantilla para usarla; mientras tanto se usa la base incluida.")
+        else:
+            ss["cod_plantilla_info"] = None
+        solo_cod = st.checkbox("Incluir solo las referencias que ya tienen UDI-DI", value=False, key="cod_solo_cod",
+                               help="Por defecto van todas las referencias; las que no tienen código se marcan en la revisión (y van al libro de faltantes).")
+        if st.button("📦 Generar los archivos de INVIMA", key="cod_btn_zip", use_container_width=True, type="primary"):
+            if modo.startswith("La oficial") and plantilla is None:
+                st.error("Sube primero la plantilla oficial (o elige la base incluida).")
+            else:
+                cerrar = None
+                try:
+                    upd, cerrar = _barra("Generando archivos…")
+                    with st.spinner("Revisando y generando…"):
+                        h = nq.revisar_tabla(ss["cod_tabla"], listas=_listas_vigentes(), gmdn_ref=ss.get("gmdn_ref") or None)
+                        ss["cod_h"], ss["cod_h_firma"] = h, _firma(ss["cod_tabla"])
+                        archivos, resumen, aud = ns.archivos_invima(ss["cod_tabla"], plantilla=plantilla, solo_con_codigo=solo_cod, hallazgos=h,
+                                                                    progreso=lambda a, b: upd(a, b))
+                    cerrar()
+                    if not archivos:
+                        ss["cod_zip"] = None
+                        if resumen is not None and not resumen.empty:
+                            st.error("No se generó ningún archivo. Esto es lo que pasó con cada registro:")
+                            st.dataframe(resumen[["Cliente", "Registro", "Auditoría del archivo"]], hide_index=True, use_container_width=True)
+                        else:
+                            st.warning("No hay filas para generar (revisa que la tabla tenga registro y, si marcaste la casilla, UDI-DI).")
+                    else:
+                        ss["cod_zip"] = {"zip": ni.empaquetar_zip(archivos), "resumen": resumen, "aud": aud,
+                                         "nombre": f"archivos_INVIMA_{_ahora()}.zip", "n": len(archivos), "firma": _firma(ss["cod_tabla"])}
+                        if ctx.get("registrar_log"):
+                            try:
+                                ctx["registrar_log"](ctx.get("usuario", ""), f"Estándar semántico — archivos INVIMA ({len(archivos)} registros)", len(archivos))
+                            except Exception:
+                                pass
+                except Exception as e:
+                    st.error(f"No pude generar los archivos: {e}")
+                finally:
+                    if cerrar:
+                        cerrar()
+        z = ss.get("cod_zip")
+        if z:
+            if z.get("firma") != _firma(ss["cod_tabla"]):
+                st.warning("⚠️ La tabla cambió después de generar estos archivos: el zip de abajo ya no la refleja. Genéralos de nuevo antes de cargarlos.")
+            st.dataframe(z["resumen"], hide_index=True, use_container_width=True)
+            if not z["aud"].empty:
+                st.error("⛔ El auditor encontró diferencias entre la tabla y el archivo generado. NO los cargues; genera de nuevo o avísame.")
+                st.dataframe(z["aud"].drop(columns=["fila"], errors="ignore"), hide_index=True, use_container_width=True)
+            else:
+                st.success("✅ El auditor releyó cada archivo con dos lectores distintos y todo coincide con la tabla.")
+            if z["resumen"]["Archivo"].astype(str).str.startswith("—").any():
+                st.warning("Hay registro(s) SIN archivo (están en la tabla con «— (no generado)»): mira el motivo en «Auditoría del archivo».")
+            if (z["resumen"]["Borrador"] == "Sí").any():
+                st.warning("Los archivos marcados «_BORRADOR» tienen errores pendientes en la revisión de calidad (paso 4): corrígelos antes de cargarlos a INVIMA.")
+            st.download_button(f"📥 {z['nombre']} ({z['n']} archivo(s))", data=z["zip"], file_name=z["nombre"], mime=ZIP_MIME,
+                               key="cod_dl_zip", use_container_width=True)
+            st.caption("Dentro del zip hay una carpeta por cliente y, dentro, «INVIMA <registro>» con su plantilla — como organizas tu Drive.")
+
+    st.markdown("**Otros entregables**")
+    d1, d2, d3, d4 = st.columns(4)
     with d1:
-        if st.button("📗 Generar libro de estándar semántico", key="cod_btn_libro", use_container_width=True,
-                     help="Usa el libro que generaste en la pestaña 1 (con DATOS EMPRESA) y le llena la hoja DATOS DE LAS REFERENCIAS. "
+        if st.button("📗 Libro de estándar semántico (formato anterior)", key="cod_btn_libro", use_container_width=True,
+                     help="Usa el libro que generaste en Registros Sanitarios (con DATOS EMPRESA) y le llena la hoja DATOS DE LAS REFERENCIAS. "
                           "Si no has generado ninguno, usa la plantilla en blanco."):
             gen = ss.get("rs_libro_generado")
             base_bytes = gen[0] if gen else ctx["bytes_plantilla"]()
@@ -315,20 +687,222 @@ def render_tab_codigos(ctx: dict):
         lib = ss.get("cod_libro")
         if lib:
             st.download_button(f"📥 {lib[1]}", data=lib[0], file_name=lib[1], mime=XLSX_MIME, key="cod_dl_libro", use_container_width=True)
-            st.caption(f"{lib[2]} fila(s) en DATOS DE LAS REFERENCIAS" + ("" if lib[3] else " · ⚠ sin la hoja DATOS EMPRESA (genera primero el libro en la pestaña 1)."))
+            st.caption(f"{lib[2]} fila(s) en DATOS DE LAS REFERENCIAS" + ("" if lib[3] else " · ⚠ sin la hoja DATOS EMPRESA (genera primero el libro en Registros Sanitarios)."))
     with d2:
         cli_sel = st.selectbox("Faltantes de…", ["Todos los clientes"] + clientes, key="cod_sel_faltantes", label_visibility="collapsed")
+        _cli_falt = None if cli_sel.startswith("Todos") else cli_sel
         st.download_button("📥 Libro de faltantes (para el cliente)",
-                           data=ns.libro_faltantes(ss["cod_tabla"], None if cli_sel.startswith("Todos") else cli_sel),
+                           data=_entregable(ss, "faltantes", f"{_firma(ss['cod_tabla'])}|{_cli_falt}",
+                                            lambda: ns.libro_faltantes(ss["cod_tabla"], _cli_falt)),
                            file_name=f"faltantes_{_ahora()}.xlsx", mime=XLSX_MIME, key="cod_dl_falt", use_container_width=True)
     with d3:
-        st.download_button("📥 Reporte con evidencias", data=ns.reporte_evidencias(ss["cod_tabla"], ss.get("cod_rev")),
+        _rev = ss.get("cod_rev")
+        st.download_button("📥 Reporte con evidencias",
+                           data=_entregable(ss, "evidencias", f"{_firma(ss['cod_tabla'])}|{_firma(_rev) if _rev is not None else ''}",
+                                            lambda: ns.reporte_evidencias(ss["cod_tabla"], _rev)),
                            file_name=f"codigos_evidencias_{_ahora()}.xlsx", mime=XLSX_MIME, key="cod_dl_rep", use_container_width=True)
+    with d4:
+        h = ss.get("cod_h")
+        if h is not None:
+            st.download_button("📥 Informe de calidad",
+                               data=_entregable(ss, "informe_qc", f"{_firma(ss['cod_tabla'])}|{_firma(h)}",
+                                                lambda: nq.informe_xlsx(h, nq.resumen_por_registro(ss["cod_tabla"], h), nq.conteo_por_agente(h))),
+                               file_name=f"informe_calidad_{_ahora()}.xlsx", mime=XLSX_MIME, key="cod_dl_qc", use_container_width=True)
+        else:
+            st.button("📥 Informe de calidad", disabled=True, key="cod_dl_qc_off", use_container_width=True, help="Ejecuta primero el equipo de revisores (paso 4).")
 
     with st.expander("🔗 Dónde verificar a mano lo que no se puede consultar aquí"):
         for e in nc.enlaces_verificacion():
             st.markdown(f"- **[{e['fuente']}]({e['url']})** — {e['para']}")
         st.caption("Para códigos GMDN, la fuente oficial es GMDN Agency (tiene usuario de solo consulta): ahí se confirma que el código esté activo.")
+
+
+def render_tab_codigos(ctx: dict):
+    """Flujo guiado de Estándar Semántico."""
+    import nexus_codigos as nc
+    import nexus_semantico as ns
+    ss = st.session_state
+    for k, v in (("cod_base", None), ("cod_tabla", None), ("cod_ver", 0), ("cod_rev", None), ("cod_msg", ""), ("cod_libro", None),
+                 ("cod_h", None), ("cod_h_firma", ""), ("cod_zip", None), ("gmdn_ref", {}), ("cod_plantilla_info", None)):
+        ss.setdefault(k, v)
+    st.markdown(
+        "<p style='color:#475569;'>Busca los <b>UDI-DI</b> y los <b>GMDN</b> de las referencias, completa los atributos que pide INVIMA y arma "
+        "<b>un archivo de la plantilla por cada registro sanitario</b>, revisado por un equipo de controles automáticos. "
+        "<b>Regla de oro:</b> nunca se deduce ni se corrige un código — solo entra lo que una fuente o un documento dice, "
+        "y queda anotado de dónde salió.</p>", unsafe_allow_html=True)
+    with st.expander("📖 Guía rápida: cómo se usa y qué revisa cada control", expanded=False):
+        st.markdown(
+            "**Orden de trabajo**\n"
+            "1. **Referencias**: salen del consolidado de ✅ Registros Sanitarios, de un Excel, o de archivos de INVIMA que ya hiciste.\n"
+            "2. **Buscar** en GUDID (EE. UU.), NMPA (China) y EUDAMED (UE). Solo se llena solo lo que coincide con la *misma* referencia y una empresa afín al fabricante; lo demás queda como candidato para que decidas.\n"
+            "3. **Tabla de trabajo**: corriges o completas a mano; la presentación comercial y la unidad mínima de consumo van en el cuadro de atributos.\n"
+            "4. **Verificar**: confirma que cada UDI-DI existe y es de esa referencia.\n"
+            "5. **Equipo de revisores**: formato, coherencia, vocabulario de INVIMA, fuentes, GMDN, completitud y un auditor que relee el archivo ya generado.\n"
+            "6. **Entregables**: un zip con una carpeta por cliente y registro. Si el registro tiene errores pendientes, el archivo sale marcado `_BORRADOR`.\n\n"
+            "**Reglas que la app respeta**\n"
+            "- Un UDI-DI jamás se deduce ni se «corrige» (ni por secuencia ni por dígito de control): puede ser de otro producto. Si no existe, queda en *faltantes* y se crea en GS1.\n"
+            "- El mismo UDI-DI puede repetirse entre registros distintos, pero **no dentro de un mismo registro**.\n"
+            "- «Sin resultados» no significa que el código no exista: cada base solo conoce lo que se registró en ella.\n"
+            "- Los documentos no tienen que estar en español para servir; las traducciones se hacen al final.\n"
+            "- Condicional: si la solicitud la presenta un tercero y no el titular, INVIMA pide **poder**; si el fabricante no tiene UDI-DI, debe crearlo en GS1."
+        )
+    _paso_entrada(ctx, ns)
+    if ss["cod_tabla"] is None or ss["cod_tabla"].empty:
+        st.info("Carga referencias para empezar: desde el consolidado de ✅ Registros Sanitarios, desde un Excel o desde archivos de INVIMA ya hechos.")
+        return
+    _paso_buscar(ctx, ns, nc)
+    _paso_candidatos(ns)
+    _paso_codigos_existentes(ctx, ns)
+    _paso_tabla(ctx, ns)
+    _paso_verificar(ns)
+    _paso_calidad()
+    _paso_entregables(ctx, ns, nc)
+
+
+# =========================================================================================
+# DIAGNÓSTICO
+# =========================================================================================
+def _estado(ok, texto_ok="✅ listo", texto_no="⛔ falta"):
+    return texto_ok if ok else texto_no
+
+
+def _hay_gemini(ctx, hay) -> bool:
+    """¿Hay llave de Gemini? Se pregunta a la misma función que usa la app para leerla (así el diagnóstico no puede contradecirla)."""
+    f = ctx.get("obtener_key_gemini")
+    if f:
+        try:
+            return bool(str(f() or "").strip())
+        except Exception:
+            return False
+    return hay("gemini", "api_key") or hay("GEMINI_API_KEY")
+
+
+def render_diagnostico(ctx: dict):
+    """Pantalla de salud del sistema. Nunca muestra el valor de un secreto, solo si existe y si tiene pinta de válido."""
+    import importlib
+    import platform
+    import shutil
+    import sys
+    import nexus_codigos as nc
+    ss = st.session_state
+    st.markdown("<p style='color:#475569;'>Revisa en un vistazo si todo lo que necesita Estándar Semántico está bien configurado. "
+                "No muestra ningún secreto: solo si existe y si parece válido.</p>", unsafe_allow_html=True)
+
+    st.markdown("##### 🧩 Archivos de la aplicación")
+    filas = []
+    for mod in ("nexus_codigos", "nexus_semantico", "nexus_invima", "nexus_calidad", "nexus_dossier", "nexus_ui"):
+        try:
+            m = importlib.import_module(mod)
+            filas.append({"Archivo": mod + ".py", "Estado": "✅ cargado", "Versión": getattr(m, "VERSION", getattr(m, "VERSION_MOTOR", "—"))})
+        except Exception as e:
+            filas.append({"Archivo": mod + ".py", "Estado": f"⛔ {type(e).__name__}: {str(e)[:80]}", "Versión": "—"})
+    st.dataframe(pd.DataFrame(filas), hide_index=True, use_container_width=True)
+    if any(f["Estado"].startswith("⛔") for f in filas):
+        st.error("Falta subir a GitHub alguno de los archivos de arriba (junto a app.py) o tiene un error.")
+
+    st.markdown("##### 🔐 Secrets (solo se ve si existen)")
+
+    def hay(*ruta):
+        try:
+            v = st.secrets
+            for k in ruta:
+                v = v[k]
+            return bool(str(v).strip()) if not hasattr(v, "keys") else True
+        except Exception:
+            return False
+    k_fda = ""
+    try:
+        k_fda = str(st.secrets.get("openfda_api_key", "")).strip()
+    except Exception:
+        pass
+    valida = nc.llave_openfda_valida(k_fda) if k_fda else None
+    sec = [
+        {"Secret": "gcp (cuenta de servicio de Google · Sheets/usuarios)", "Estado": _estado(hay("gcp"), "✅ presente", "⛔ falta"), "Para qué": "Iniciar sesión y registrar historial"},
+        {"Secret": "gemini.api_key", "Estado": _estado(_hay_gemini(ctx, hay), "✅ presente", "⛔ falta"), "Para qué": "Lectura de documentos con IA"},
+        {"Secret": "openfda_api_key", "Estado": ("➖ no hay (se usa sin llave: 1.000 consultas/día)" if not k_fda else
+                                                  ("✅ formato válido" if valida else "⚠️ NO parece una llave real (se ignora; bórrala o pon la verdadera)")),
+         "Para qué": "Subir el límite de consultas a openFDA (opcional)"},
+        {"Secret": "socrata_app_token", "Estado": _estado(hay("socrata_app_token"), "✅ presente", "➖ no hay (opcional)"), "Para qué": "Consultas a datos.gov.co (opcional)"},
+    ]
+    st.dataframe(pd.DataFrame(sec), hide_index=True, use_container_width=True)
+    if hay("oauth_drive") or hay("drive"):
+        st.caption("ℹ️ Tu Secrets todavía tiene `oauth_drive` o `drive`: eran de Documentación Post-Venta, que ya no está en esta app. Puedes borrarlos.")
+
+    st.markdown("##### 🖥️ Programas y paquetes")
+    pk = []
+    for nombre, ver in (("Python", platform.python_version()), ("Streamlit", getattr(st, "__version__", "?")), ("pandas", pd.__version__)):
+        pk.append({"Componente": nombre, "Estado": f"✅ {ver}"})
+    for mod in ("openpyxl", "xlsxwriter", "requests", "bs4", "selenium", "pypdf", "gspread"):
+        try:
+            m = importlib.import_module(mod)
+            pk.append({"Componente": mod, "Estado": f"✅ {getattr(m, '__version__', 'instalado')}"})
+        except Exception:
+            pk.append({"Componente": mod, "Estado": "⛔ no instalado (revisa requirements.txt)"})
+    navegador = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+    driver = shutil.which("chromedriver") or shutil.which("chromium.chromedriver")
+    pk.append({"Componente": "Chromium (EUDAMED)", "Estado": "✅ " + navegador if navegador else "⛔ no está (revisa packages.txt: chromium)"})
+    pk.append({"Componente": "chromedriver (EUDAMED)", "Estado": "✅ " + driver if driver else "⛔ no está (revisa packages.txt: chromium-driver)"})
+    st.dataframe(pd.DataFrame(pk), hide_index=True, use_container_width=True)
+    st.caption(f"Python {sys.version.split()[0]} · {platform.system()}")
+
+    st.markdown("##### 🌐 Conexiones")
+    st.caption("Cada prueba hace una sola consulta liviana.")
+    if st.button("🔌 Probar las conexiones", key="diag_btn_probar", use_container_width=True):
+        import requests
+        res = []
+
+        def probar(nombre, fn):
+            t = time.time()
+            try:
+                ok, detalle = fn()
+            except Exception as e:
+                ok, detalle = False, f"{type(e).__name__}: {nc.sin_secretos(e)[:120]}"
+            res.append({"Servicio": nombre, "Estado": ("✅ " if ok else "⛔ ") + detalle, "Tiempo": f"{time.time() - t:.1f} s"})
+
+        def p_openfda():
+            params = {"limit": 1}
+            if valida:
+                params["api_key"] = k_fda
+            r = requests.get(nc.URL_OPENFDA_UDI, params=params, timeout=15, headers={"User-Agent": nc._UA})
+            resto = r.headers.get("X-RateLimit-Remaining")
+            if r.status_code == 200:
+                return True, "responde" + (f" · te quedan {resto} consultas hoy" if resto else "")
+            if r.status_code == 403:
+                return False, "403: la llave de openFDA es inválida (quítala de Secrets o pon la real)"
+            if r.status_code == 429:
+                return False, ("429: se alcanzó el límite de consultas de openFDA (sin llave: 240 por minuto y 1.000 por día por conexión). "
+                               "Espera un minuto, o pon una llave gratuita en Secrets (openfda_api_key) para subir el límite a 120.000 por día")
+            return False, f"HTTP {r.status_code}"
+
+        def p_gudid():
+            r = requests.get(nc.URL_GUDID_LOOKUP, params={"di": "00000000000000"}, timeout=15, headers={"User-Agent": nc._UA})
+            return r.status_code < 500, f"responde (HTTP {r.status_code})"
+
+        def p_nmpa():
+            r = requests.get(nc.URL_NMPA_HOME, timeout=15, headers={"User-Agent": nc._UA})
+            return r.status_code < 500, f"responde (HTTP {r.status_code})"
+
+        def p_gemini():
+            if not ctx.get("gemini"):
+                return False, "no disponible en esta sesión"
+            t = ctx["gemini"]("Responde solo con la palabra OK.", [{"role": "user", "content": "ping"}], max_tokens=20, timeout=25)
+            return bool(str(t).strip()), "responde"
+
+        def p_sheets():
+            if not ctx.get("cliente_gspread"):
+                return False, "no disponible en esta sesión"
+            c = ctx["cliente_gspread"]()
+            return c is not None, "credenciales válidas"
+
+        probar("openFDA (UDI)", p_openfda)
+        probar("AccessGUDID (NIH)", p_gudid)
+        probar("NMPA (China)", p_nmpa)
+        probar("Gemini (IA)", p_gemini)
+        probar("Google Sheets", p_sheets)
+        ss["diag_res"] = res
+    if ss.get("diag_res"):
+        st.dataframe(pd.DataFrame(ss["diag_res"]), hide_index=True, use_container_width=True)
+    st.caption("Los sitios de Corea (MFDS), GMDN Agency y datos.gov.co pueden bloquear servidores en la nube; para esos se dan los enlaces de consulta manual.")
 
 
 # =========================================================================================

@@ -13,11 +13,9 @@ import shutil
 import re
 import json
 from pypdf import PdfReader, PdfWriter
-import uuid
 import unicodedata
 import difflib
 import zipfile
-import mimetypes
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -57,9 +55,7 @@ COLUMNAS_USUARIOS = ["usuario", "contraseña", "nombre", "fecha_nacimiento"]
 # ==========================================================
 
 def _obtener_credenciales_google():
-    """Construye las credenciales de la cuenta de servicio. Se separó de
-    get_gspread_client() para poder reutilizar las mismas credenciales con
-    la API de Google Drive (Documentación Post-Venta) sin duplicar código."""
+    """Construye las credenciales de la cuenta de servicio de Google (se usa con Google Sheets)."""
     creds_dict = dict(st.secrets["gcp"])
     creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
     return ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, SCOPE)
@@ -2322,326 +2318,6 @@ def buscar_logo(nombre_base):
             return obtener_base64_imagen(ruta)
     return ""
 
-# ==========================================================
-# GOOGLE DRIVE — DOCUMENTACIÓN POST-VENTA
-# ==========================================================
-# Reutiliza la misma cuenta de servicio que ya se usa para Google Sheets
-# (el scope de Drive ya estaba incluido en SCOPE desde el principio).
-# Se trabaja con la API REST de Drive directamente vía 'requests', igual
-# que con Gemini, para no agregar dependencias nuevas.
-#
-# Estructura que se replica en Drive:
-#   Carpeta raíz (la que tú compartiste, [drive] folder_id en Secrets)
-#     └── Fabricante
-#           └── Equipo
-#                 └── Referencia
-#                       └── (los archivos de esa referencia)
-
-def _obtener_id_carpeta_raiz_postventa():
-    """Lee el ID de la carpeta raíz desde Secrets. Si por error se pegó la
-    URL completa de Drive (ej: '.../folders/ABC123?usp=drive_link') en vez
-    del ID solo, lo extrae automáticamente en vez de fallar."""
-    try:
-        valor = st.secrets["drive"]["folder_id"]
-    except Exception:
-        return None
-    if not valor:
-        return None
-    valor = valor.strip()
-    coincidencia = re.search(r"/folders/([a-zA-Z0-9_-]+)", valor)
-    if coincidencia:
-        return coincidencia.group(1)
-    # Si viene con parámetros tipo '?usp=drive_link' pegados al ID solo
-    return valor.split("?")[0].strip("/")
-
-
-def _obtener_token_drive():
-    """Obtiene un token de acceso a Drive usando OAuth con la cuenta del
-    USUARIO (no la cuenta de servicio). Esto es necesario porque las
-    cuentas de servicio gratuitas de Google NO tienen cuota de
-    almacenamiento propia y no pueden crear archivos con contenido real
-    (ni subiéndolos de cero ni copiándolos) — solo pueden leer/listar.
-    El token se renueva en cada llamada a partir del 'refresh_token'
-    guardado en Secrets, que no caduca salvo que se revoque el acceso
-    manualmente desde la cuenta de Google."""
-    try:
-        client_id = st.secrets["oauth_drive"]["client_id"]
-        client_secret = st.secrets["oauth_drive"]["client_secret"]
-        refresh_token = st.secrets["oauth_drive"]["refresh_token"]
-    except Exception:
-        raise RuntimeError(
-            "No hay credenciales OAuth de Drive configuradas. Agrega en "
-            "Settings → Secrets de Streamlit Cloud:\n\n"
-            "[oauth_drive]\nclient_id = \"...\"\nclient_secret = \"...\"\n"
-            "refresh_token = \"...\"\n\n"
-            "(se consiguen siguiendo la guía paso a paso que te compartí)."
-        )
-    respuesta = requests.post(
-        "https://oauth2.googleapis.com/token",
-        data={
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        },
-        timeout=30,
-    )
-    if respuesta.status_code != 200:
-        # Google normalmente manda el motivo real en el cuerpo de la
-        # respuesta (ej. 'invalid_grant' = el refresh_token ya no sirve,
-        # expiró o fue revocado) -- antes esto se perdía y solo se veía
-        # '400 Bad Request', sin decir POR QUÉ.
-        try:
-            detalle = respuesta.json()
-            motivo = detalle.get("error", "desconocido")
-            descripcion = detalle.get("error_description", "")
-        except Exception:
-            motivo, descripcion = "desconocido", respuesta.text[:200]
-
-        if motivo == "invalid_grant":
-            raise RuntimeError(
-                "El acceso a tu Google Drive personal ya no es válido "
-                f"(Google dice: '{descripcion or 'invalid_grant'}'). Esto pasa normalmente por una de estas "
-                "razones:\n\n"
-                "1. Si el proyecto de Google Cloud donde creaste estas credenciales sigue en modo "
-                "'Testing' (no publicado/verificado), Google expira el refresh_token automáticamente "
-                "a los 7 días, sin importar si lo usas seguido -- esta es la causa más común.\n"
-                "2. Revocaste el acceso manualmente desde tu cuenta de Google (myaccount.google.com → "
-                "Seguridad → Acceso de terceros a tu cuenta).\n"
-                "3. Cambiaste la contraseña de esa cuenta de Google recientemente.\n\n"
-                "La solución es la misma en los tres casos: hay que generar un refresh_token nuevo "
-                "siguiendo la guía de autorización y actualizarlo en Settings → Secrets de Streamlit "
-                "Cloud. Si el proyecto sigue en 'Testing', esto habrá que repetirlo cada ~7 días hasta "
-                "que publiques el proyecto de Google Cloud (o lo dejes en Testing pero sabiendo que "
-                "hay que renovar el token periódicamente)."
-            )
-        raise RuntimeError(
-            f"No se pudo renovar el acceso a Google Drive (Google respondió: '{motivo}' -- "
-            f"{descripcion or respuesta.text[:200]})."
-        )
-    return respuesta.json()["access_token"]
-
-
-def _drive_listar_hijos(token, parent_id):
-    """Devuelve un diccionario {nombre: {'id':..., 'mimeType':...}} con los
-    hijos directos (carpetas y archivos) de una carpeta de Drive."""
-    resultados = {}
-    page_token = None
-    while True:
-        params = {
-            "q": f"'{parent_id}' in parents and trashed = false",
-            "fields": "nextPageToken, files(id, name, mimeType)",
-            "pageSize": 1000,
-        }
-        if page_token:
-            params["pageToken"] = page_token
-        respuesta = requests.get(
-            "https://www.googleapis.com/drive/v3/files",
-            headers={"Authorization": f"Bearer {token}"},
-            params=params,
-            timeout=30,
-        )
-        respuesta.raise_for_status()
-        datos = respuesta.json()
-        for f in datos.get("files", []):
-            resultados[f["name"]] = {"id": f["id"], "mimeType": f["mimeType"]}
-        page_token = datos.get("nextPageToken")
-        if not page_token:
-            break
-    return resultados
-
-
-def _drive_crear_carpeta(token, nombre, parent_id):
-    respuesta = requests.post(
-        "https://www.googleapis.com/drive/v3/files?fields=id,name",
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        json={"name": nombre, "mimeType": "application/vnd.google-apps.folder", "parents": [parent_id]},
-        timeout=30,
-    )
-    respuesta.raise_for_status()
-    return respuesta.json()["id"]
-
-
-def _drive_obtener_o_crear_carpeta(token, nombre, parent_id, cache_hijos=None):
-    """Busca una subcarpeta por nombre dentro de parent_id; si no existe,
-    la crea. 'cache_hijos' (opcional) evita listar Drive repetidamente
-    cuando se procesan muchas referencias del mismo fabricante/equipo."""
-    hijos = cache_hijos if cache_hijos is not None else _drive_listar_hijos(token, parent_id)
-    existente = hijos.get(nombre)
-    if existente and existente["mimeType"] == "application/vnd.google-apps.folder":
-        return existente["id"], False  # False = ya existía
-    nuevo_id = _drive_crear_carpeta(token, nombre, parent_id)
-    if cache_hijos is not None:
-        cache_hijos[nombre] = {"id": nuevo_id, "mimeType": "application/vnd.google-apps.folder"}
-    return nuevo_id, True  # True = se creó ahora
-
-
-def _drive_subir_archivo(token, nombre, contenido_bytes, mimetype, parent_id):
-    """Sube un archivo a Drive usando 'multipart upload' construido a mano
-    (multipart/related), siguiendo el formato exacto que pide la API de
-    Drive — los multipart automáticos de 'requests' usan un Content-Type
-    distinto (multipart/form-data) que la API de Drive no garantiza
-    aceptar, así que se arma el cuerpo manualmente para evitar sorpresas."""
-    boundary = uuid.uuid4().hex
-    metadata = json.dumps({"name": nombre, "parents": [parent_id]})
-    cuerpo = (
-        f"--{boundary}\r\n"
-        f"Content-Type: application/json; charset=UTF-8\r\n\r\n"
-        f"{metadata}\r\n"
-        f"--{boundary}\r\n"
-        f"Content-Type: {mimetype}\r\n\r\n"
-    ).encode("utf-8") + contenido_bytes + f"\r\n--{boundary}--".encode("utf-8")
-
-    respuesta = requests.post(
-        "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": f"multipart/related; boundary={boundary}",
-        },
-        data=cuerpo,
-        timeout=120,
-    )
-    respuesta.raise_for_status()
-    return respuesta.json()
-
-
-def _procesar_zip_postventa(bytes_zip, token, carpeta_raiz_id):
-    """Recorre el .zip subido (Fabricante/Equipo/Referencia/archivo) y:
-    - Crea en Drive las carpetas que falten (Fabricante > Equipo > Referencia)
-    - Sube los archivos que no existan todavía en esa referencia
-    - Los archivos sueltos en la raíz del .zip (que no pertenecen a ningún
-      fabricante) se guardan en una carpeta 'DOCUMENTOS GENERALES'.
-    - NO sobrescribe ni renombra archivos que ya existan: los reporta como
-      'conflicto pendiente' para que el usuario decida qué hacer.
-    Devuelve una lista de filas (una por archivo procesado) con su estado."""
-    filas = []
-    cache_carpetas_fabricante = _drive_listar_hijos(token, carpeta_raiz_id)
-    cache_carpetas_equipo = {}   # clave: id de carpeta fabricante -> dict hijos
-    cache_carpetas_referencia = {}  # clave: id de carpeta equipo -> dict hijos
-    cache_archivos_referencia = {}  # clave: id de carpeta referencia -> dict hijos
-    id_carpeta_generales = None  # se crea/obtiene solo si hace falta
-
-    with zipfile.ZipFile(io.BytesIO(bytes_zip)) as zf:
-        nombres = [n for n in zf.namelist() if not n.endswith("/")]
-
-        for nombre_entrada in nombres:
-            ruta = nombre_entrada.strip("/")
-            partes = ruta.split("/")
-
-            # ── Archivo suelto en la raíz (no pertenece a ningún fabricante) ──
-            if len(partes) == 1:
-                nombre_archivo = partes[0]
-                if not nombre_archivo:
-                    continue
-                if id_carpeta_generales is None:
-                    id_carpeta_generales, _ = _drive_obtener_o_crear_carpeta(
-                        token, "DOCUMENTOS GENERALES", carpeta_raiz_id, cache_carpetas_fabricante
-                    )
-                    cache_archivos_referencia[id_carpeta_generales] = _drive_listar_hijos(token, id_carpeta_generales)
-                archivos_generales = cache_archivos_referencia[id_carpeta_generales]
-
-                if nombre_archivo in archivos_generales:
-                    filas.append({
-                        "Fabricante": "(general)", "Equipo": "-", "Referencia": "-",
-                        "Archivo": nombre_archivo, "Estado": "🟡 CONFLICTO: ya existe (no se subió, pendiente de decisión)"
-                    })
-                    continue
-                try:
-                    contenido = zf.read(nombre_entrada)
-                    mimetype = mimetypes.guess_type(nombre_archivo)[0] or "application/octet-stream"
-                    _drive_subir_archivo(token, nombre_archivo, contenido, mimetype, id_carpeta_generales)
-                    archivos_generales[nombre_archivo] = {"id": "nuevo", "mimeType": mimetype}
-                    filas.append({
-                        "Fabricante": "(general)", "Equipo": "-", "Referencia": "-",
-                        "Archivo": nombre_archivo, "Estado": "✅ Subido a DOCUMENTOS GENERALES"
-                    })
-                except Exception as e:
-                    filas.append({
-                        "Fabricante": "(general)", "Equipo": "-", "Referencia": "-",
-                        "Archivo": nombre_archivo, "Estado": f"❌ Error: {e}"
-                    })
-                continue
-
-            if len(partes) == 4:
-                fabricante, equipo, referencia, nombre_archivo = partes
-            elif len(partes) == 3:
-                # Equipo sin subcarpeta de referencia: se usa el mismo nombre
-                # del equipo como referencia, para mantener siempre 4 niveles
-                # consistentes dentro de Drive (Fabricante/Equipo/Equipo/archivo).
-                fabricante, equipo, nombre_archivo = partes
-                referencia = equipo
-            else:
-                filas.append({
-                    "Fabricante": "?", "Equipo": "?", "Referencia": "?",
-                    "Archivo": ruta, "Estado": f"⚠ Ignorado (se esperaban 1, 3 o 4 niveles, tiene {len(partes)})"
-                })
-                continue
-
-            if not nombre_archivo:
-                continue
-
-            # Carpeta del fabricante
-            id_fabricante, _ = _drive_obtener_o_crear_carpeta(
-                token, fabricante, carpeta_raiz_id, cache_carpetas_fabricante
-            )
-
-            # Carpeta del equipo
-            if id_fabricante not in cache_carpetas_equipo:
-                cache_carpetas_equipo[id_fabricante] = _drive_listar_hijos(token, id_fabricante)
-            id_equipo, _ = _drive_obtener_o_crear_carpeta(
-                token, equipo, id_fabricante, cache_carpetas_equipo[id_fabricante]
-            )
-
-            # Carpeta de la referencia
-            if id_equipo not in cache_carpetas_referencia:
-                cache_carpetas_referencia[id_equipo] = _drive_listar_hijos(token, id_equipo)
-            id_referencia, _ = _drive_obtener_o_crear_carpeta(
-                token, referencia, id_equipo, cache_carpetas_referencia[id_equipo]
-            )
-
-            # Archivos ya existentes en esa referencia
-            if id_referencia not in cache_archivos_referencia:
-                cache_archivos_referencia[id_referencia] = _drive_listar_hijos(token, id_referencia)
-            archivos_existentes = cache_archivos_referencia[id_referencia]
-
-            if nombre_archivo in archivos_existentes:
-                filas.append({
-                    "Fabricante": fabricante, "Equipo": equipo, "Referencia": referencia,
-                    "Archivo": nombre_archivo, "Estado": "🟡 CONFLICTO: ya existe (no se subió, pendiente de decisión)"
-                })
-                continue
-
-            try:
-                contenido = zf.read(nombre_entrada)
-                mimetype = mimetypes.guess_type(nombre_archivo)[0] or "application/octet-stream"
-                _drive_subir_archivo(token, nombre_archivo, contenido, mimetype, id_referencia)
-                archivos_existentes[nombre_archivo] = {"id": "nuevo", "mimeType": mimetype}
-                filas.append({
-                    "Fabricante": fabricante, "Equipo": equipo, "Referencia": referencia,
-                    "Archivo": nombre_archivo, "Estado": "✅ Subido"
-                })
-            except Exception as e:
-                filas.append({
-                    "Fabricante": fabricante, "Equipo": equipo, "Referencia": referencia,
-                    "Archivo": nombre_archivo, "Estado": f"❌ Error: {e}"
-                })
-
-    return filas
-
-
-# ==========================================================
-# PROCESAMIENTO DE REMISIONES → CARPETAS FINALES POST-VENTA
-# ==========================================================
-# Flujo: PDF de remisión -> texto -> IA extrae pedido/remisión/cliente y
-# los equipos de la tabla -> IA cruza cada equipo con el árbol de carpetas
-# (Fabricante/Equipo/Referencia) ya existente en Drive -> se copian esos
-# documentos (sin moverlos del original) dentro de una carpeta nueva por
-# cliente, en 'CARPETA FINAL POST-VENTA'.
-
-NOMBRE_CARPETA_FINAL_POSTVENTA = "CARPETA FINAL POST-VENTA"
-NOMBRE_CARPETA_GENERALES = "DOCUMENTOS GENERALES"
-
-
 def _texto_pdf_es_confiable(texto, umbral_basura=0.12, umbral_tokens_basura=0.30):
     """Heurística para detectar texto de PDF corrupto/ilegible -- no basta
     con mirar la CANTIDAD de texto extraído, porque un documento puede sacar
@@ -2684,7 +2360,7 @@ def _texto_pdf_es_confiable(texto, umbral_basura=0.12, umbral_tokens_basura=0.30
 
 
 def _extraer_texto_pdf(bytes_pdf):
-    """Extrae el texto de un PDF de remisión. Si el PDF es una imagen
+    """Extrae el texto de un PDF. Si el PDF es una imagen
     escaneada sin texto seleccionable, el resultado vendrá vacío o muy
     corto (eso se detecta más adelante para avisar en vez de fallar).
 
@@ -2705,143 +2381,6 @@ def _extraer_texto_pdf(bytes_pdf):
         except Exception:
             continue  # se pierde solo ESA página, no el documento entero
     return "\n".join(textos_paginas).strip()
-
-
-def _mensaje_error_drive(e):
-    """Extrae el mensaje de error real que devuelve la API de Drive
-    (viene en el cuerpo de la respuesta como JSON), en vez de solo el
-    genérico '404 Client Error' / '403 Client Error' que da 'requests'."""
-    respuesta = getattr(e, "response", None)
-    if respuesta is not None:
-        try:
-            datos_error = respuesta.json()
-            return datos_error.get("error", {}).get("message", respuesta.text[:200])
-        except Exception:
-            return (respuesta.text or str(e))[:200]
-    return str(e)
-
-
-def _drive_descargar_archivo(token, file_id):
-    """Descarga el contenido (bytes) de un archivo de Drive. Se usa en vez
-    de 'files.copy' (que falla porque las cuentas de servicio no tienen
-    cuota propia: ver _mensaje_error_drive más abajo) — descargando y
-    subiendo de nuevo el archivo (como una subida normal) sí funciona,
-    porque ese consumo de cuota se atribuye al dueño de la carpeta
-    destino, no a la cuenta de servicio."""
-    respuesta = requests.get(
-        f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media",
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=120,
-    )
-    respuesta.raise_for_status()
-    return respuesta.content
-
-
-def _drive_listar_archivos_de_carpeta(token, folder_id):
-    """Como _drive_listar_hijos, pero se queda solo con los archivos
-    (descarta subcarpetas)."""
-    hijos = _drive_listar_hijos(token, folder_id)
-    return {n: i for n, i in hijos.items() if i["mimeType"] != "application/vnd.google-apps.folder"}
-
-
-def _construir_arbol_referencias_drive(token, carpeta_raiz_id):
-    """Recorre todo el árbol Fabricante > Equipo > [Referencia] ya
-    organizado en Drive y devuelve una lista plana de combinaciones
-    encontradas, cada una con el id de la carpeta donde están sus
-    documentos (la de Referencia, o la del Equipo si no tiene
-    subcarpetas de referencia — mismo criterio usado al subir)."""
-    arbol = []
-    fabricantes = _drive_listar_hijos(token, carpeta_raiz_id)
-    for nombre_fab, info_fab in fabricantes.items():
-        if info_fab["mimeType"] != "application/vnd.google-apps.folder":
-            continue
-        if nombre_fab in (NOMBRE_CARPETA_GENERALES, NOMBRE_CARPETA_FINAL_POSTVENTA):
-            continue
-        equipos = _drive_listar_hijos(token, info_fab["id"])
-        for nombre_equipo, info_equipo in equipos.items():
-            if info_equipo["mimeType"] != "application/vnd.google-apps.folder":
-                continue
-            hijos_equipo = _drive_listar_hijos(token, info_equipo["id"])
-            subcarpetas = {
-                n: i for n, i in hijos_equipo.items()
-                if i["mimeType"] == "application/vnd.google-apps.folder"
-            }
-            if subcarpetas:
-                for nombre_ref, info_ref in subcarpetas.items():
-                    arbol.append({
-                        "fabricante": nombre_fab, "equipo": nombre_equipo,
-                        "referencia": nombre_ref, "folder_id": info_ref["id"]
-                    })
-            else:
-                arbol.append({
-                    "fabricante": nombre_fab, "equipo": nombre_equipo,
-                    "referencia": nombre_equipo, "folder_id": info_equipo["id"]
-                })
-    return arbol
-
-
-def _analizar_remision_con_ia(texto_pdf, arbol_referencias, pdf_bytes=None):
-    """Le pide a Gemini que extraiga pedido/remisión/cliente y la lista de
-    equipos de la tabla, y que cruce cada equipo con la lista de carpetas
-    (Fabricante/Equipo/Referencia) que ya existen en Drive. Devuelve un
-    dict ya parseado desde el JSON de la respuesta.
-
-    Si 'pdf_bytes' viene informado (remisión escaneada, sin texto
-    extraíble), se adjunta el PDF directamente para que Gemini lo lea
-    como imagen."""
-    lista_candidatos = "\n".join(
-        f"{e['fabricante']} | {e['equipo']} | {e['referencia']}" for e in arbol_referencias
-    )
-    system_prompt = (
-        "Eres un asistente que extrae información de documentos de remisión/entrega "
-        "en español, y la cruza con una lista de carpetas de documentación técnica "
-        "ya organizadas por Fabricante, Equipo y Referencia.\n\n"
-        "El documento puede venir como texto extraído de un PDF (el orden de las "
-        "líneas puede salir un poco desordenado por la extracción automática), o "
-        "como el archivo PDF adjunto directamente (cuando es una remisión "
-        "escaneada, en cuyo caso debes leerla visualmente como si fuera una "
-        "imagen). Interpreta el contenido de todas formas.\n\n"
-        "Identifica cada línea de la tabla que corresponda a un EQUIPO/DISPOSITIVO "
-        "MÉDICO real (ignora líneas de garantías, mantenimientos, servicios, fletes, "
-        "descuentos u otros conceptos que no sean un equipo físico).\n\n"
-        "Para cada equipo identificado, busca en la siguiente lista de combinaciones "
-        "(Fabricante | Equipo | Referencia) cuál es la que mejor corresponde a la "
-        "descripción de ese equipo en la remisión (la descripción puede no coincidir "
-        "exactamente en palabras; usa tu criterio semántico, por ejemplo 'MONITOR DE "
-        "SIGNOS VITALES UMEC 100' corresponde a Equipo='MONITORES DE SIGNOS' y "
-        "Referencia='UMEC 100'). Si no encuentras ninguna coincidencia razonablemente "
-        "confiable, indícalo como sin coincidencia en vez de adivinar.\n\n"
-        f"LISTA DE COMBINACIONES EXISTENTES EN DRIVE:\n{lista_candidatos}\n\n"
-        "Responde ÚNICAMENTE con un JSON con este formato exacto, sin texto adicional, "
-        "sin comentarios y sin marcado markdown (sin ```):\n"
-        '{"numero_pedido": "", "numero_remision": "", "cliente": "", "items": '
-        '[{"descripcion_original": "", "fabricante": "", "equipo": "", "referencia": "", '
-        '"coincidencia": "alta|baja|sin_coincidencia"}]}\n'
-        "Si algún campo no se encuentra en el documento, usa cadena vacía. Si "
-        "'coincidencia' es 'sin_coincidencia', deja fabricante/equipo/referencia vacíos."
-    )
-    mensaje_usuario = texto_pdf[:15000] if texto_pdf else (
-        "(Esta remisión no tiene texto extraíble por métodos normales — "
-        "probablemente está escaneada como imagen. Léela directamente del "
-        "archivo PDF adjunto.)"
-    )
-    respuesta_texto = _llamar_gemini_api(
-        system_prompt=system_prompt,
-        mensajes=[{"role": "user", "content": mensaje_usuario}],
-        modelo=MODELO_IA_CALIDAD,
-        max_tokens=1500,
-        pdf_bytes=pdf_bytes,
-    )
-    texto_json = respuesta_texto.strip()
-    if texto_json.startswith("```"):
-        texto_json = texto_json.strip("`")
-        if texto_json.lower().startswith("json"):
-            texto_json = texto_json[4:]
-    inicio = texto_json.find("{")
-    fin = texto_json.rfind("}")
-    if inicio != -1 and fin != -1:
-        texto_json = texto_json[inicio:fin + 1]
-    return json.loads(texto_json)
 
 
 def _localizar_referencias_en_texto(texto, referencias, ventana=280):
@@ -3861,190 +3400,10 @@ def _construir_zip_desde_resultados(resultados, bytes_por_archivo):
     return archivos_zip
 
 
-def _analizar_zip_remisiones(bytes_zip, token, carpeta_raiz_id, callback_progreso=None):
-    """FASE 1: analiza el .zip de remisiones con IA y arma la lista de
-    'grupos' (remisión + equipo encontrado, con sus archivos disponibles
-    en Drive), SIN COPIAR nada todavía. El usuario revisa y marca/desmarca
-    qué archivos quiere antes de confirmar la copia real (ver
-    _ejecutar_copia_seleccionada más abajo). 'callback_progreso(indice,
-    total, nombre_archivo)' se llama antes de procesar cada PDF."""
-    grupos = []
-    informativas = []  # casos sin coincidencia, sin texto, o con error (no requieren selección)
-
-    arbol_referencias = _construir_arbol_referencias_drive(token, carpeta_raiz_id)
-    if not arbol_referencias:
-        return {"grupos": [], "informativas": [{
-            "Remision": "-", "Cliente": "-", "Equipo": "-", "Referencia": "-",
-            "Estado": "⚠ No se encontró ningún equipo documentado en Drive todavía. "
-                      "Sube primero la documentación de los fabricantes."
-        }]}
-
-    with zipfile.ZipFile(io.BytesIO(bytes_zip)) as zf:
-        nombres_pdf = [n for n in zf.namelist() if n.lower().endswith(".pdf") and not n.endswith("/")]
-        total = len(nombres_pdf)
-
-        for idx, nombre_entrada in enumerate(nombres_pdf):
-            nombre_archivo_pdf = nombre_entrada.split("/")[-1]
-            if callback_progreso:
-                callback_progreso(idx, total, nombre_archivo_pdf)
-
-            try:
-                bytes_pdf = zf.read(nombre_entrada)
-                texto_pdf = _extraer_texto_pdf(bytes_pdf)
-                if len(texto_pdf) < 30:
-                    # Probablemente escaneada: se manda el PDF directo a
-                    # Gemini para que lo lea como imagen, en vez de descartarla.
-                    analisis = _analizar_remision_con_ia("", arbol_referencias, pdf_bytes=bytes_pdf)
-                else:
-                    analisis = _analizar_remision_con_ia(texto_pdf, arbol_referencias)
-            except Exception as e:
-                informativas.append({
-                    "Remision": nombre_archivo_pdf, "Cliente": "-", "Equipo": "-", "Referencia": "-",
-                    "Estado": f"❌ Error analizando con IA: {e}"
-                })
-                continue
-
-            numero_pedido = (analisis.get("numero_pedido") or "").strip()
-            numero_remision = (analisis.get("numero_remision") or "").strip()
-            cliente = (analisis.get("cliente") or "").strip()
-            items = analisis.get("items") or []
-
-            nombre_carpeta_cliente = " ".join(p for p in [numero_pedido, numero_remision, cliente] if p)
-            if not nombre_carpeta_cliente:
-                nombre_carpeta_cliente = nombre_archivo_pdf
-
-            if not items:
-                informativas.append({
-                    "Remision": nombre_archivo_pdf, "Cliente": cliente or "-",
-                    "Equipo": "-", "Referencia": "-",
-                    "Estado": "⚠ No se identificaron equipos en la tabla de esta remisión"
-                })
-                continue
-
-            for idx_item, item in enumerate(items):
-                descripcion = (item.get("descripcion_original") or "").strip()
-                fabricante_m = (item.get("fabricante") or "").strip()
-                equipo_m = (item.get("equipo") or "").strip()
-                referencia_m = (item.get("referencia") or "").strip()
-                coincidencia = (item.get("coincidencia") or "").strip().lower()
-
-                if coincidencia == "sin_coincidencia" or not equipo_m or not referencia_m:
-                    informativas.append({
-                        "Remision": nombre_archivo_pdf, "Cliente": cliente or "-",
-                        "Equipo": descripcion or "-", "Referencia": "-",
-                        "Estado": "🟠 PENDIENTE: no se encontró carpeta de Drive correspondiente"
-                    })
-                    continue
-
-                entrada_arbol = next(
-                    (e for e in arbol_referencias
-                     if e["equipo"].strip().lower() == equipo_m.lower()
-                     and e["referencia"].strip().lower() == referencia_m.lower()
-                     and (not fabricante_m or e["fabricante"].lower() == fabricante_m.lower())),
-                    None
-                )
-                if entrada_arbol is None:
-                    informativas.append({
-                        "Remision": nombre_archivo_pdf, "Cliente": cliente or "-",
-                        "Equipo": descripcion or f"{equipo_m} {referencia_m}", "Referencia": referencia_m,
-                        "Estado": "🟠 PENDIENTE: la IA sugirió una carpeta que no coincide exactamente"
-                    })
-                    continue
-
-                archivos_origen = _drive_listar_archivos_de_carpeta(token, entrada_arbol["folder_id"])
-                if not archivos_origen:
-                    informativas.append({
-                        "Remision": nombre_archivo_pdf, "Cliente": cliente or "-",
-                        "Equipo": equipo_m, "Referencia": referencia_m,
-                        "Estado": "🟠 PENDIENTE: la carpeta de ese equipo no tiene archivos"
-                    })
-                    continue
-
-                grupos.append({
-                    "id_grupo": f"{idx}_{idx_item}",
-                    "remision": nombre_archivo_pdf,
-                    "cliente": cliente or "-",
-                    "nombre_carpeta_cliente": nombre_carpeta_cliente,
-                    "equipo": equipo_m,
-                    "referencia": referencia_m,
-                    "archivos_disponibles": [
-                        {"nombre": nombre, "id": info["id"], "mimeType": info.get("mimeType", "")}
-                        for nombre, info in archivos_origen.items()
-                    ],
-                })
-
-    return {"grupos": grupos, "informativas": informativas}
-
-
-def _ejecutar_copia_seleccionada(token, carpeta_raiz_id, grupos, obtener_seleccion_archivo):
-    """FASE 2: ya con la selección de archivos confirmada por el usuario
-    ('obtener_seleccion_archivo(id_grupo, id_archivo) -> bool'), crea las
-    carpetas que falten y copia (descarga + sube) solo los archivos que
-    quedaron marcados."""
-    filas = []
-    id_carpeta_final, _ = _drive_obtener_o_crear_carpeta(
-        token, NOMBRE_CARPETA_FINAL_POSTVENTA, carpeta_raiz_id
-    )
-    cache_carpetas_cliente = {}
-
-    for grupo in grupos:
-        archivos_seleccionados = [
-            a for a in grupo["archivos_disponibles"]
-            if obtener_seleccion_archivo(grupo["id_grupo"], a["id"])
-        ]
-        if not archivos_seleccionados:
-            filas.append({
-                "Remision": grupo["remision"], "Cliente": grupo["cliente"],
-                "Equipo": grupo["equipo"], "Referencia": grupo["referencia"],
-                "Estado": "⏭ Omitido (no se seleccionó ningún archivo de este equipo)"
-            })
-            continue
-
-        nombre_carpeta_cliente = grupo["nombre_carpeta_cliente"]
-        if nombre_carpeta_cliente not in cache_carpetas_cliente:
-            id_cliente, _ = _drive_obtener_o_crear_carpeta(token, nombre_carpeta_cliente, id_carpeta_final)
-            cache_carpetas_cliente[nombre_carpeta_cliente] = id_cliente
-        id_carpeta_cliente = cache_carpetas_cliente[nombre_carpeta_cliente]
-
-        nombre_subcarpeta_equipo = f"{grupo['equipo']} - {grupo['referencia']}"
-        id_subcarpeta_equipo, _ = _drive_obtener_o_crear_carpeta(
-            token, nombre_subcarpeta_equipo, id_carpeta_cliente
-        )
-
-        copiados = 0
-        errores_copia = []
-        for archivo in archivos_seleccionados:
-            try:
-                contenido = _drive_descargar_archivo(token, archivo["id"])
-                mimetype = archivo.get("mimeType") or mimetypes.guess_type(archivo["nombre"])[0] or "application/octet-stream"
-                _drive_subir_archivo(token, archivo["nombre"], contenido, mimetype, id_subcarpeta_equipo)
-                copiados += 1
-            except Exception as e:
-                errores_copia.append(f"{archivo['nombre']}: {_mensaje_error_drive(e)}")
-
-        if copiados == 0 and errores_copia:
-            estado_fila = f"❌ No se pudo copiar ningún archivo. Detalle: {errores_copia[0]}"
-        else:
-            estado_fila = (
-                f"✅ {copiados}/{len(archivos_seleccionados)} documento(s) copiado(s) a "
-                f"'{NOMBRE_CARPETA_FINAL_POSTVENTA}/{nombre_carpeta_cliente}/{nombre_subcarpeta_equipo}'"
-            )
-            if errores_copia:
-                estado_fila += f" (⚠ {len(errores_copia)} fallaron: {errores_copia[0]})"
-
-        filas.append({
-            "Remision": grupo["remision"], "Cliente": grupo["cliente"],
-            "Equipo": grupo["equipo"], "Referencia": grupo["referencia"],
-            "Estado": estado_fila
-        })
-
-    return filas
-
-
 # ==========================================================
 # ACCESSGUDID — FUNCIÓN DE BÚSQUEDA POR REFERENCIA (extraída
 # para poder paralelizarla con ThreadPoolExecutor y así acelerar
-# la extracción masiva sin perder ninguna lógica existente)
+# la extracción masiva (Estándar Semántico) sin perder ninguna lógica existente)
 # ==========================================================
 
 def _procesar_detalle_accessgudid(href, ref, session, headers, company_names_filtro, reintentos=2):
@@ -4821,7 +4180,7 @@ def _procesar_referencia_eudamed(driver, referencia, primera_vez, limite_resulta
 
 # ==========================================================
 # ADAPTADOR EUDAMED PARA EL MOTOR DE CÓDIGOS (nexus_codigos.py)
-# Reutiliza el scraper de arriba (el mismo de Extracción Masiva) y devuelve los resultados
+# Reutiliza el scraper de arriba (el mismo de Estándar Semántico › Extracción masiva) y devuelve los resultados
 # en el formato del motor: un candidato por UDI-DI, con coincidencia de referencia y afinidad
 # del fabricante calculadas por el motor. No inventa nada: solo lo que EUDAMED muestra.
 # ==========================================================
@@ -5101,7 +4460,7 @@ def _marcar_estado_eudamed(en_uso, usuario=""):
 # ==========================================================
 # PESTAÑAS POR CORRIDA + LIMPIEZA AUTOMÁTICA A 72 HORAS
 # ==========================================================
-# Cada corrida de extracción masiva (AccessGudid, Eudamed) guarda sus
+# Cada corrida de Estándar Semántico (extracción AccessGudid, Eudamed) guarda sus
 # resultados en una pestaña PROPIA (no en una compartida que crece para
 # siempre), nombrada con la fecha y la cantidad de referencias. Una hoja
 # de registro aparte ("RegistroPestañasResultados") guarda quién la creó
@@ -5909,7 +5268,7 @@ else:
     st.markdown(CSS_GLOBAL, unsafe_allow_html=True)
 
     # KEEP-ALIVE: se inyecta en TODAS las pantallas internas, no solo en
-    # Extracción Masiva, así la sesión se mantiene activa sin importar en
+    # Estándar Semántico, así la sesión se mantiene activa sin importar en
     # qué pestaña de la app esté el usuario mientras espera.
     _inyectar_keep_alive()
 
@@ -6007,9 +5366,8 @@ else:
 
         nav_items = [
             ("🏠 Menú Principal",       "Inicio"),
-            ("🚀 Extracción Masiva",     "ExtraccionMasiva"),
+            ("📗 Estándar Semántico",   "EstandarSemantico"),
             ("✅ Registros Sanitarios", "ValidacionRS"),
-            ("📄 Documentación Post-Venta", "DocumentacionPostVenta"),
             ("🔢 Codificación",          "Codificacion"),
             ("📁 Creación de Dossier",   "CreacionDossier"),
             ("📋 Historiales y Reportes", "Historiales"),
@@ -6041,7 +5399,7 @@ else:
             st.session_state["usuario_activo_real"] = ""
             st.session_state["seccion_activa"] = "Inicio"
             st.session_state["_avisos_72h_revisados"] = False
-            for clave_cache in ["mod_cache", "dm_cache", "analisis_remisiones"]:
+            for clave_cache in ["mod_cache", "dm_cache"]:
                 st.session_state.pop(clave_cache, None)
             st.rerun()
 
@@ -6071,6 +5429,10 @@ else:
             st.session_state["seccion_activa"] = "Perfil"
             st.rerun()
         st.markdown('</div>', unsafe_allow_html=True)
+
+    # Si la sesión quedó en una pantalla que ya no existe (p. ej. «DocumentacionPostVenta» de la versión anterior), se vuelve al menú.
+    if st.session_state["seccion_activa"] not in ({sec for _, sec in nav_items} | {"Perfil", "Admin"}):
+        st.session_state["seccion_activa"] = "Inicio"
 
     # ==========================================================
     # VISTA 0: MI PERFIL
@@ -6139,11 +5501,11 @@ else:
 
         st.markdown("""
             <div class="card-azul">
-                <h4>1. Extracción Masiva (AccessGudid + Eudamed)</h4>
-                <p>Carga masiva de archivos Excel para cruce con AccessGUDID (FDA) y Eudamed (UE), en una sola pantalla dividida.</p>
+                <h4>1. Estándar Semántico</h4>
+                <p>Busca y verifica los códigos UDI-DI y GMDN (AccessGUDID, EUDAMED, FDA, China), arma los archivos para INVIMA y revisa errores automáticamente.</p>
             </div>""", unsafe_allow_html=True)
-        if st.button("🚀 Ingresar al Módulo de Extracción Masiva", key="btn_ext", use_container_width=True):
-            st.session_state["seccion_activa"] = "ExtraccionMasiva"; st.rerun()
+        if st.button("📗 Ingresar a Estándar Semántico", key="btn_ext", use_container_width=True):
+            st.session_state["seccion_activa"] = "EstandarSemantico"; st.rerun()
 
         st.markdown("""
             <div class="card-azul" style="border-left-color:#15803d;">
@@ -6179,14 +5541,18 @@ else:
                 st.session_state["seccion_activa"] = "Admin"; st.rerun()
 
     # ==========================================================
-    # VISTA 2: EXTRACCIÓN MASIVA — PANTALLA DIVIDIDA
-    # AccessGudid (izquierda) | Eudamed (derecha)
+    # VISTA 2: ESTÁNDAR SEMÁNTICO
+    #   🧭 Flujo guiado (códigos → verificación → archivos INVIMA, con control de calidad)
+    #   🚀 Extracción masiva: AccessGudid (izquierda) | Eudamed (derecha)
+    #   📎 Búsqueda de códigos en documentos
+    #   🩺 Diagnóstico del sistema
     # ==========================================================
-    elif st.session_state["seccion_activa"] == "ExtraccionMasiva":
-        st.markdown("<h3 style='color:#0b1d3a;margin-bottom:4px;'>🚀 Extracción Masiva</h3>", unsafe_allow_html=True)
+    elif st.session_state["seccion_activa"] == "EstandarSemantico":
+        st.markdown("<h3 style='color:#0b1d3a;margin-bottom:4px;'>📗 Estándar Semántico</h3>", unsafe_allow_html=True)
         st.markdown(
-            "<p style='color:#475569;margin-bottom:18px;'>Trabaja con ambas fuentes en paralelo: "
-            "AccessGUDID (FDA) a la izquierda, Eudamed (UE) a la derecha.</p>",
+            "<p style='color:#475569;margin-bottom:18px;'>Códigos UDI-DI y GMDN de las referencias de tus clientes "
+            "(Resolución 1405 de 2022): búsqueda en varias bases, verificación, archivos listos para INVIMA y un equipo "
+            "de revisores automáticos que detecta errores antes de que salgan.</p>",
             unsafe_allow_html=True
         )
         _boton_activar_notificaciones()
@@ -6216,1111 +5582,900 @@ else:
                 "cuántos quedaron sin procesar — en ambas fuentes."
             )
 
-        col_gudid, col_eudamed = st.columns(2)
+        tab_flujo, tab_ext, tab_docs, tab_diag = st.tabs([
+            "🧭 Flujo guiado", "🚀 Extracción masiva", "📎 Búsqueda en documentos", "🩺 Diagnóstico"
+        ])
 
-        # ──────────────────────────────────────────────
-        # COLUMNA IZQUIERDA: ACCESSGUDID (FDA)
-        # ──────────────────────────────────────────────
-        with col_gudid:
-            st.markdown('<div class="col-extraccion-titulo">🚀 AccessGudid (FDA)</div>', unsafe_allow_html=True)
+        with tab_flujo:
+            try:
+                from nexus_ui import render_tab_codigos as _render_flujo
+                _render_flujo({
+                    "bytes_plantilla": _bytes_plantilla_estandar_semantico,
+                    "extraer_texto_pdf": _extraer_texto_pdf,
+                    "texto_confiable": _texto_pdf_es_confiable,
+                    "buscar_en_documento": _buscar_codigos_udi_en_documento,
+                    "eudamed_fn": _eudamed_para_codigos,
+                    "registrar_log": registrar_log,
+                    "usuario": st.session_state.get("usuario_activo_real", ""),
+                    "gemini": _llamar_gemini_api,
+                })
+            except ImportError as _e_nx:
+                st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_codigos.py, nexus_semantico.py, "
+                         f"nexus_dossier.py, nexus_calidad.py, nexus_invima.py y nexus_ui.py. Detalle: {_e_nx}")
 
-            archivo_cargado = st.file_uploader(
-                "Sube tu archivo de Excel (.xlsx)", type=["xlsx"], key="uploader_gudid"
-            )
+        with tab_diag:
+            try:
+                from nexus_ui import render_diagnostico as _render_diag
+                _render_diag({"gemini": _llamar_gemini_api, "obtener_key_gemini": _obtener_api_key_gemini,
+                              "cliente_gspread": get_gspread_client, "registrar_log": registrar_log,
+                              "crear_driver": _crear_driver_eudamed})
+            except ImportError as _e_nx2:
+                st.error(f"Falta subir a GitHub el archivo nexus_ui.py (o los módulos nexus_*). Detalle: {_e_nx2}")
 
-            reanudar_gudid = st.checkbox(
-                "🔄 Reanudar una corrida interrumpida (en vez de empezar de cero)",
-                key="chk_reanudar_gudid",
-                help="Si una corrida se cortó (por ejemplo, por un reinicio del servidor mientras el PC "
-                     "estaba sin tocar), usa esto para continuar solo con lo que falte, sin repetir lo "
-                     "que ya se guardó."
-            )
-            nombre_hoja_a_reanudar = None
-            if reanudar_gudid:
-                try:
-                    hoja_registro_gudid = _obtener_o_crear_hoja(NOMBRE_HOJA_REGISTRO_PESTANAS, ENCABEZADOS_REGISTRO_PESTANAS)
-                    registros_gudid_disponibles = [
-                        r for r in hoja_registro_gudid.get_all_records() if r.get("Tipo") == "AccessGudid"
-                    ]
-                except Exception:
-                    registros_gudid_disponibles = []
+        with tab_ext:
+            st.caption("Trabaja con ambas fuentes en paralelo: AccessGUDID (FDA) a la izquierda, Eudamed (UE) a la derecha.")
+            col_gudid, col_eudamed = st.columns(2)
 
-                if registros_gudid_disponibles:
-                    # La corrida más reciente queda preseleccionada primero —
-                    # normalmente es la que el usuario quiere continuar.
-                    nombres_disponibles_gudid = [r["NombrePestaña"] for r in registros_gudid_disponibles][::-1]
-                    nombre_hoja_a_reanudar = st.selectbox(
-                        "¿Cuál corrida quieres reanudar? (la más reciente aparece primero)",
-                        nombres_disponibles_gudid,
-                        key="select_reanudar_gudid"
-                    )
-                    st.caption(
-                        "Sube el MISMO archivo de Excel original completo (con todas las referencias) — "
-                        "se va a comparar contra lo que ya está guardado en esa pestaña, y solo se "
-                        "procesará lo que falte o lo que haya quedado marcado como 'Error de red'."
-                    )
-                else:
-                    st.info("No hay ninguna corrida de AccessGudid registrada todavía para reanudar.")
-                    reanudar_gudid = False
+            # ──────────────────────────────────────────────
+            # COLUMNA IZQUIERDA: ACCESSGUDID (FDA)
+            # ──────────────────────────────────────────────
+            with col_gudid:
+                st.markdown('<div class="col-extraccion-titulo">🚀 AccessGudid (FDA)</div>', unsafe_allow_html=True)
 
-            with st.expander("⚙ Filtrar por fabricante (opcional)"):
-                for i in range(len(st.session_state["lista_filtros_company"])):
-                    col_campo, col_quitar = st.columns([5, 1])
-                    with col_campo:
-                        valor_actual = st.text_input(
-                            f"Fabricante #{i+1}",
-                            value=st.session_state["lista_filtros_company"][i],
-                            key=f"company_filtro_{i}",
-                            placeholder="Ej: MEDTRONIC",
-                            label_visibility="collapsed"
-                        )
-                        st.session_state["lista_filtros_company"][i] = valor_actual
-                    with col_quitar:
-                        if len(st.session_state["lista_filtros_company"]) > 1:
-                            if st.button("✖", key=f"quitar_company_{i}", use_container_width=True):
-                                st.session_state["lista_filtros_company"].pop(i)
-                                st.rerun()
-                if st.button("➕ Agregar otro fabricante", key="btn_agregar_company", use_container_width=True):
-                    st.session_state["lista_filtros_company"].append("")
-                    st.rerun()
+                archivo_cargado = st.file_uploader(
+                    "Sube tu archivo de Excel (.xlsx)", type=["xlsx"], key="uploader_gudid"
+                )
 
-            company_names_filtro = [
-                c.strip().upper() for c in st.session_state["lista_filtros_company"] if c.strip()
-            ]
-
-            conectar_boton = st.button(
-                "🔄 Reanudar Extracción AccessGudid" if reanudar_gudid else "🚀 Iniciar Extracción AccessGudid",
-                disabled=(archivo_cargado is None),
-                use_container_width=True, key="btn_iniciar_gudid"
-            )
-
-            contenedor_gudid = st.container()
-
-            if archivo_cargado and conectar_boton:
-                with contenedor_gudid:
-                    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+                reanudar_gudid = st.checkbox(
+                    "🔄 Reanudar una corrida interrumpida (en vez de empezar de cero)",
+                    key="chk_reanudar_gudid",
+                    help="Si una corrida se cortó (por ejemplo, por un reinicio del servidor mientras el PC "
+                         "estaba sin tocar), usa esto para continuar solo con lo que falte, sin repetir lo "
+                         "que ya se guardó."
+                )
+                nombre_hoja_a_reanudar = None
+                if reanudar_gudid:
                     try:
-                        bytes_data = archivo_cargado.read()
-                        df = pd.read_excel(io.BytesIO(bytes_data), header=None, dtype=str)
-                        df[0] = df[0].astype(str).str.strip()
-                        referencias_totales = [r for r in df[0].tolist() if r and r != "nan"]
-                        total_refs = len(referencias_totales)
-                    except Exception as e:
-                        st.error(f"Error al abrir el archivo de Excel: {e}"); st.stop()
-
-                    # cantidad_previamente_completadas / total_refs_original_excel:
-                    # se usan SOLO para que el contador en pantalla muestre el
-                    # avance REAL acumulado (incluyendo lo ya guardado en una
-                    # corrida anterior), en vez de reiniciar visualmente en 0
-                    # cada vez que se reanuda. La lista que se procesa de
-                    # verdad (referencias_totales) ya estaba bien filtrada en
-                    # el código original — esto solo corrige lo que se MUESTRA.
-                    if reanudar_gudid and nombre_hoja_a_reanudar:
-                        # Modo reanudar: se compara contra lo que ya está guardado
-                        # en esa pestaña, y solo se procesa lo que falte o lo que
-                        # haya quedado marcado como 'Error de red (reintentar)'.
-                        nombre_hoja_gudid = nombre_hoja_a_reanudar
-                        try:
-                            hoja_existente_gudid = _obtener_o_crear_hoja(
-                                nombre_hoja_gudid,
-                                ["Fecha", "Usuario", "Referencia_Original", "Primary_DI_Number",
-                                 "Nombre_Empresa_FDA", "Codigo_GMDN", "Definicion_GMDN",
-                                 "Estado_GMDN", "Issuing_Agency"]
-                            )
-                            # OJO: sin 'numericise_ignore', gspread convierte
-                            # referencias que parecen números (ej. '1202.5075')
-                            # a float/int — eso rompía la comparación contra el
-                            # Excel (que sí las trae como texto) y por eso
-                            # 'reanudar' no detectaba nada como ya hecho.
-                            filas_existentes_gudid = hoja_existente_gudid.get_all_records(
-                                numericise_ignore=['all']
-                            )
-                        except Exception as e:
-                            st.error(f"No se pudo leer la pestaña a reanudar: {e}"); st.stop()
-
-                        refs_para_reintentar = {
-                            str(f.get("Referencia_Original", "")).strip() for f in filas_existentes_gudid
-                            if str(f.get("Primary_DI_Number", "")).startswith("Error de red")
-                        }
-                        refs_ya_completas = {
-                            str(f.get("Referencia_Original", "")).strip() for f in filas_existentes_gudid
-                        } - refs_para_reintentar
-
-                        referencias_totales = [
-                            r for r in referencias_totales if str(r).strip() not in refs_ya_completas
+                        hoja_registro_gudid = _obtener_o_crear_hoja(NOMBRE_HOJA_REGISTRO_PESTANAS, ENCABEZADOS_REGISTRO_PESTANAS)
+                        registros_gudid_disponibles = [
+                            r for r in hoja_registro_gudid.get_all_records() if r.get("Tipo") == "AccessGudid"
                         ]
-                        total_refs = len(referencias_totales)
+                    except Exception:
+                        registros_gudid_disponibles = []
 
-                        # ── CONTADOR REAL ACUMULADO (parte del fix) ──
-                        cantidad_previamente_completadas = len(refs_ya_completas)
-                        total_refs_original_excel = cantidad_previamente_completadas + total_refs
-
-                        st.success(
-                            f"📋 Reanudando '{nombre_hoja_gudid}': {cantidad_previamente_completadas} referencia(s) "
-                            f"ya listas de {total_refs_original_excel} totales · {total_refs} pendiente(s) por procesar."
+                    if registros_gudid_disponibles:
+                        # La corrida más reciente queda preseleccionada primero —
+                        # normalmente es la que el usuario quiere continuar.
+                        nombres_disponibles_gudid = [r["NombrePestaña"] for r in registros_gudid_disponibles][::-1]
+                        nombre_hoja_a_reanudar = st.selectbox(
+                            "¿Cuál corrida quieres reanudar? (la más reciente aparece primero)",
+                            nombres_disponibles_gudid,
+                            key="select_reanudar_gudid"
                         )
-                        if total_refs == 0:
-                            st.info("🎉 No queda nada pendiente — esta corrida ya estaba completa.")
-                            st.stop()
+                        st.caption(
+                            "Sube el MISMO archivo de Excel original completo (con todas las referencias) — "
+                            "se va a comparar contra lo que ya está guardado en esa pestaña, y solo se "
+                            "procesará lo que falte o lo que haya quedado marcado como 'Error de red'."
+                        )
                     else:
-                        cantidad_previamente_completadas = 0
-                        total_refs_original_excel = total_refs
-                        st.success(f"📋 Referencias encontradas: {total_refs}")
-                        # Cada corrida guarda en SU PROPIA pestaña (no en una
-                        # compartida que crece para siempre) — se borra sola a
-                        # las 72h. De paso, se limpia cualquier otra pestaña
-                        # vieja que ya haya superado ese límite.
-                        _ejecutar_limpieza_pestanas_resultado()
-                        nombre_hoja_gudid = _generar_nombre_pestana_resultado("AccessGudid", total_refs)
-                        _registrar_pestana_resultado(
-                            nombre_hoja_gudid, st.session_state["usuario_activo_real"], "AccessGudid", total_refs
-                        )
+                        st.info("No hay ninguna corrida de AccessGudid registrada todavía para reanudar.")
+                        reanudar_gudid = False
 
-                    if company_names_filtro:
-                        st.info(f"🔎 Filtrando por: {', '.join(company_names_filtro)}")
-                    st.caption(
-                        f"💾 Esta corrida se está guardando en la pestaña '{nombre_hoja_gudid}' de tu Google "
-                        "Sheet (se elimina sola a las 72h — descarga el Excel si quieres conservarla más tiempo)."
-                    )
+                with st.expander("⚙ Filtrar por fabricante (opcional)"):
+                    for i in range(len(st.session_state["lista_filtros_company"])):
+                        col_campo, col_quitar = st.columns([5, 1])
+                        with col_campo:
+                            valor_actual = st.text_input(
+                                f"Fabricante #{i+1}",
+                                value=st.session_state["lista_filtros_company"][i],
+                                key=f"company_filtro_{i}",
+                                placeholder="Ej: MEDTRONIC",
+                                label_visibility="collapsed"
+                            )
+                            st.session_state["lista_filtros_company"][i] = valor_actual
+                        with col_quitar:
+                            if len(st.session_state["lista_filtros_company"]) > 1:
+                                if st.button("✖", key=f"quitar_company_{i}", use_container_width=True):
+                                    st.session_state["lista_filtros_company"].pop(i)
+                                    st.rerun()
+                    if st.button("➕ Agregar otro fabricante", key="btn_agregar_company", use_container_width=True):
+                        st.session_state["lista_filtros_company"].append("")
+                        st.rerun()
 
-                    texto_estado = st.empty()
-                    barra_custom = st.empty()
-                    tabla_viva   = st.empty()
-                    lista_resultados = []
-                    session = requests.Session()
-                    inicio_tiempo = time.time()
+                company_names_filtro = [
+                    c.strip().upper() for c in st.session_state["lista_filtros_company"] if c.strip()
+                ]
 
-                    # OPTIMIZACIÓN: hasta 5 referencias en paralelo (cada una hace
-                    # sus propias peticiones HTTP independientes a AccessGUDID,
-                    # así que paralelizar es seguro y acelera bastante el total).
-                    # Se bajó de 5 a 3 hilos simultáneos (y de 4 a 2 por cada
-                    # referencia con varios dispositivos) para no saturar el
-                    # sitio de AccessGUDID con demasiadas conexiones a la vez
-                    # — es algo más lento, pero más preciso y confiable.
-                    MAX_HILOS_GUDID = 2  # bajado de 3: menos peticiones simultáneas = menos "Error de red" por límite de tasa del servidor
+                conectar_boton = st.button(
+                    "🔄 Reanudar Extracción AccessGudid" if reanudar_gudid else "🚀 Iniciar Extracción AccessGudid",
+                    disabled=(archivo_cargado is None),
+                    use_container_width=True, key="btn_iniciar_gudid"
+                )
 
-                    def actualizar_barra_gudid(pct):
-                        barra_custom.markdown(
-                            f'<div class="prog-wrap"><div class="prog-bar" style="width:{pct}%;"></div></div>',
-                            unsafe_allow_html=True
-                        )
+                contenedor_gudid = st.container()
 
-                    completados = 0
-                    indice_guardado_gudid = 0  # hasta dónde de lista_resultados ya quedó guardado en Sheets
-                    # FIX: se bajó de 200 a 40 -- en una corrida muy larga,
-                    # mientras más se tarde en hacer el primer checkpoint, más
-                    # se pierde si el proceso se corta antes de llegar a él.
-                    # Guardar cada 40 referencias cuesta un poco más de tiempo
-                    # total, pero garantiza que NUNCA se pierda más que un
-                    # puñado de referencias sin guardar.
-                    INTERVALO_GUARDADO_GUDID = 40
-                    INTERVALO_TABLA_GUDID = 10  # cada cuántas se refresca la tabla en pantalla (no en cada una)
+                if archivo_cargado and conectar_boton:
+                    with contenedor_gudid:
+                        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+                        try:
+                            bytes_data = archivo_cargado.read()
+                            df = pd.read_excel(io.BytesIO(bytes_data), header=None, dtype=str)
+                            df[0] = df[0].astype(str).str.strip()
+                            referencias_totales = [r for r in df[0].tolist() if r and r != "nan"]
+                            total_refs = len(referencias_totales)
+                        except Exception as e:
+                            st.error(f"Error al abrir el archivo de Excel: {e}"); st.stop()
 
-                    with ThreadPoolExecutor(max_workers=MAX_HILOS_GUDID) as executor:
-                        futuros = {
-                            executor.submit(
-                                _buscar_referencia_accessgudid, ref, session, headers, company_names_filtro,
-                                limite_resultados=limite_resultados_compartido
-                            ): ref
-                            for ref in referencias_totales
-                        }
-                        for futuro in as_completed(futuros):
-                            ref_actual = futuros[futuro]
+                        # cantidad_previamente_completadas / total_refs_original_excel:
+                        # se usan SOLO para que el contador en pantalla muestre el
+                        # avance REAL acumulado (incluyendo lo ya guardado en una
+                        # corrida anterior), en vez de reiniciar visualmente en 0
+                        # cada vez que se reanuda. La lista que se procesa de
+                        # verdad (referencias_totales) ya estaba bien filtrada en
+                        # el código original — esto solo corrige lo que se MUESTRA.
+                        if reanudar_gudid and nombre_hoja_a_reanudar:
+                            # Modo reanudar: se compara contra lo que ya está guardado
+                            # en esa pestaña, y solo se procesa lo que falte o lo que
+                            # haya quedado marcado como 'Error de red (reintentar)'.
+                            nombre_hoja_gudid = nombre_hoja_a_reanudar
                             try:
+                                hoja_existente_gudid = _obtener_o_crear_hoja(
+                                    nombre_hoja_gudid,
+                                    ["Fecha", "Usuario", "Referencia_Original", "Primary_DI_Number",
+                                     "Nombre_Empresa_FDA", "Codigo_GMDN", "Definicion_GMDN",
+                                     "Estado_GMDN", "Issuing_Agency"]
+                                )
+                                # OJO: sin 'numericise_ignore', gspread convierte
+                                # referencias que parecen números (ej. '1202.5075')
+                                # a float/int — eso rompía la comparación contra el
+                                # Excel (que sí las trae como texto) y por eso
+                                # 'reanudar' no detectaba nada como ya hecho.
+                                filas_existentes_gudid = hoja_existente_gudid.get_all_records(
+                                    numericise_ignore=['all']
+                                )
+                            except Exception as e:
+                                st.error(f"No se pudo leer la pestaña a reanudar: {e}"); st.stop()
+
+                            refs_para_reintentar = {
+                                str(f.get("Referencia_Original", "")).strip() for f in filas_existentes_gudid
+                                if str(f.get("Primary_DI_Number", "")).startswith("Error de red")
+                            }
+                            refs_ya_completas = {
+                                str(f.get("Referencia_Original", "")).strip() for f in filas_existentes_gudid
+                            } - refs_para_reintentar
+
+                            referencias_totales = [
+                                r for r in referencias_totales if str(r).strip() not in refs_ya_completas
+                            ]
+                            total_refs = len(referencias_totales)
+
+                            # ── CONTADOR REAL ACUMULADO (parte del fix) ──
+                            cantidad_previamente_completadas = len(refs_ya_completas)
+                            total_refs_original_excel = cantidad_previamente_completadas + total_refs
+
+                            st.success(
+                                f"📋 Reanudando '{nombre_hoja_gudid}': {cantidad_previamente_completadas} referencia(s) "
+                                f"ya listas de {total_refs_original_excel} totales · {total_refs} pendiente(s) por procesar."
+                            )
+                            if total_refs == 0:
+                                st.info("🎉 No queda nada pendiente — esta corrida ya estaba completa.")
+                                st.stop()
+                        else:
+                            cantidad_previamente_completadas = 0
+                            total_refs_original_excel = total_refs
+                            st.success(f"📋 Referencias encontradas: {total_refs}")
+                            # Cada corrida guarda en SU PROPIA pestaña (no en una
+                            # compartida que crece para siempre) — se borra sola a
+                            # las 72h. De paso, se limpia cualquier otra pestaña
+                            # vieja que ya haya superado ese límite.
+                            _ejecutar_limpieza_pestanas_resultado()
+                            nombre_hoja_gudid = _generar_nombre_pestana_resultado("AccessGudid", total_refs)
+                            _registrar_pestana_resultado(
+                                nombre_hoja_gudid, st.session_state["usuario_activo_real"], "AccessGudid", total_refs
+                            )
+
+                        if company_names_filtro:
+                            st.info(f"🔎 Filtrando por: {', '.join(company_names_filtro)}")
+                        st.caption(
+                            f"💾 Esta corrida se está guardando en la pestaña '{nombre_hoja_gudid}' de tu Google "
+                            "Sheet (se elimina sola a las 72h — descarga el Excel si quieres conservarla más tiempo)."
+                        )
+
+                        texto_estado = st.empty()
+                        barra_custom = st.empty()
+                        tabla_viva   = st.empty()
+                        lista_resultados = []
+                        session = requests.Session()
+                        inicio_tiempo = time.time()
+
+                        # OPTIMIZACIÓN: hasta 5 referencias en paralelo (cada una hace
+                        # sus propias peticiones HTTP independientes a AccessGUDID,
+                        # así que paralelizar es seguro y acelera bastante el total).
+                        # Se bajó de 5 a 3 hilos simultáneos (y de 4 a 2 por cada
+                        # referencia con varios dispositivos) para no saturar el
+                        # sitio de AccessGUDID con demasiadas conexiones a la vez
+                        # — es algo más lento, pero más preciso y confiable.
+                        MAX_HILOS_GUDID = 2  # bajado de 3: menos peticiones simultáneas = menos "Error de red" por límite de tasa del servidor
+
+                        def actualizar_barra_gudid(pct):
+                            barra_custom.markdown(
+                                f'<div class="prog-wrap"><div class="prog-bar" style="width:{pct}%;"></div></div>',
+                                unsafe_allow_html=True
+                            )
+
+                        completados = 0
+                        indice_guardado_gudid = 0  # hasta dónde de lista_resultados ya quedó guardado en Sheets
+                        # FIX: se bajó de 200 a 40 -- en una corrida muy larga,
+                        # mientras más se tarde en hacer el primer checkpoint, más
+                        # se pierde si el proceso se corta antes de llegar a él.
+                        # Guardar cada 40 referencias cuesta un poco más de tiempo
+                        # total, pero garantiza que NUNCA se pierda más que un
+                        # puñado de referencias sin guardar.
+                        INTERVALO_GUARDADO_GUDID = 40
+                        INTERVALO_TABLA_GUDID = 10  # cada cuántas se refresca la tabla en pantalla (no en cada una)
+
+                        with ThreadPoolExecutor(max_workers=MAX_HILOS_GUDID) as executor:
+                            futuros = {
+                                executor.submit(
+                                    _buscar_referencia_accessgudid, ref, session, headers, company_names_filtro,
+                                    limite_resultados=limite_resultados_compartido
+                                ): ref
+                                for ref in referencias_totales
+                            }
+                            for futuro in as_completed(futuros):
+                                ref_actual = futuros[futuro]
                                 try:
-                                    filas_ref = futuro.result()
-                                except Exception:
-                                    filas_ref = [{
+                                    try:
+                                        filas_ref = futuro.result()
+                                    except Exception:
+                                        filas_ref = [{
+                                            "Referencia_Original": ref_actual, "Primary_DI_Number": "Error de red (reintentar)",
+                                            "Nombre_Empresa_FDA": "Error de red", "Codigo_GMDN": "Error de red",
+                                            "Definicion_GMDN": "Error de red", "Estado_GMDN": "Error de red",
+                                            "Issuing_Agency": "Error de red"
+                                        }]
+                                    lista_resultados.extend(filas_ref)
+                                    completados += 1
+
+                                    transcurrido = time.time() - inicio_tiempo
+                                    promedio = transcurrido / completados
+                                    restante = promedio * (total_refs - completados)
+                                    # FIX: el contador ahora muestra el avance REAL
+                                    # acumulado (lo de corridas anteriores + lo de
+                                    # esta sesión), no solo "completados/total_refs"
+                                    # de la lista ya filtrada -- así nunca parece
+                                    # que "volvió a empezar desde 0".
+                                    texto_estado.info(
+                                        f"⏳ {cantidad_previamente_completadas + completados}/{total_refs_original_excel} "
+                                        f"totales (esta sesión: {completados}/{total_refs}) | "
+                                        f"⏱ ~{int(restante)}s restantes"
+                                    )
+                                    actualizar_barra_gudid(int(completados / total_refs * 100))
+
+                                    # La tabla en pantalla NO se refresca en cada
+                                    # referencia (reenviar todas las filas acumuladas
+                                    # una por una se vuelve cada vez más pesado con
+                                    # listas grandes) — solo cada 10, y al final.
+                                    if completados % INTERVALO_TABLA_GUDID == 0 or completados == total_refs:
+                                        tabla_viva.dataframe(pd.DataFrame(lista_resultados), use_container_width=True, height=260)
+
+                                    # GUARDADO PROGRESIVO -- FIX: ahora es SÍNCRONO
+                                    # (bloqueante) en vez de lanzarse en un hilo
+                                    # aparte. El guardado en background con
+                                    # threading.Thread era justo lo que podía dejar
+                                    # datos "a medio escribir" si el contenedor se
+                                    # reiniciaba mientras ese hilo todavía corría --
+                                    # al hacerlo síncrono, cuando este bloque
+                                    # continúa es porque el checkpoint YA quedó
+                                    # guardado de verdad en Google Sheets. Cuesta
+                                    # un poco más de tiempo por checkpoint, pero es
+                                    # muchísimo más confiable.
+                                    if completados % INTERVALO_GUARDADO_GUDID == 0:
+                                        filas_nuevas_gudid = lista_resultados[indice_guardado_gudid:]
+                                        if filas_nuevas_gudid:
+                                            guardar_resultados_accessgudid(
+                                                st.session_state["usuario_activo_real"], filas_nuevas_gudid,
+                                                nombre_hoja=nombre_hoja_gudid
+                                            )
+                                            indice_guardado_gudid = len(lista_resultados)
+                                except Exception as e:
+                                    # Blindaje extra: si algo inesperado falla procesando
+                                    # esta referencia puntual (no la búsqueda en sí, que
+                                    # ya tiene su propio manejo, sino algo en este bloque),
+                                    # se registra y se sigue con las demás en vez de que
+                                    # toda la corrida se caiga en silencio.
+                                    lista_resultados.append({
                                         "Referencia_Original": ref_actual, "Primary_DI_Number": "Error de red (reintentar)",
-                                        "Nombre_Empresa_FDA": "Error de red", "Codigo_GMDN": "Error de red",
+                                        "Nombre_Empresa_FDA": f"Error inesperado: {e}", "Codigo_GMDN": "Error de red",
                                         "Definicion_GMDN": "Error de red", "Estado_GMDN": "Error de red",
                                         "Issuing_Agency": "Error de red"
-                                    }]
-                                lista_resultados.extend(filas_ref)
-                                completados += 1
+                                    })
+                                    completados += 1
 
-                                transcurrido = time.time() - inicio_tiempo
-                                promedio = transcurrido / completados
-                                restante = promedio * (total_refs - completados)
-                                # FIX: el contador ahora muestra el avance REAL
-                                # acumulado (lo de corridas anteriores + lo de
-                                # esta sesión), no solo "completados/total_refs"
-                                # de la lista ya filtrada -- así nunca parece
-                                # que "volvió a empezar desde 0".
-                                texto_estado.info(
-                                    f"⏳ {cantidad_previamente_completadas + completados}/{total_refs_original_excel} "
-                                    f"totales (esta sesión: {completados}/{total_refs}) | "
-                                    f"⏱ ~{int(restante)}s restantes"
-                                )
-                                actualizar_barra_gudid(int(completados / total_refs * 100))
-
-                                # La tabla en pantalla NO se refresca en cada
-                                # referencia (reenviar todas las filas acumuladas
-                                # una por una se vuelve cada vez más pesado con
-                                # listas grandes) — solo cada 10, y al final.
-                                if completados % INTERVALO_TABLA_GUDID == 0 or completados == total_refs:
-                                    tabla_viva.dataframe(pd.DataFrame(lista_resultados), use_container_width=True, height=260)
-
-                                # GUARDADO PROGRESIVO -- FIX: ahora es SÍNCRONO
-                                # (bloqueante) en vez de lanzarse en un hilo
-                                # aparte. El guardado en background con
-                                # threading.Thread era justo lo que podía dejar
-                                # datos "a medio escribir" si el contenedor se
-                                # reiniciaba mientras ese hilo todavía corría --
-                                # al hacerlo síncrono, cuando este bloque
-                                # continúa es porque el checkpoint YA quedó
-                                # guardado de verdad en Google Sheets. Cuesta
-                                # un poco más de tiempo por checkpoint, pero es
-                                # muchísimo más confiable.
-                                if completados % INTERVALO_GUARDADO_GUDID == 0:
-                                    filas_nuevas_gudid = lista_resultados[indice_guardado_gudid:]
-                                    if filas_nuevas_gudid:
-                                        guardar_resultados_accessgudid(
-                                            st.session_state["usuario_activo_real"], filas_nuevas_gudid,
-                                            nombre_hoja=nombre_hoja_gudid
-                                        )
-                                        indice_guardado_gudid = len(lista_resultados)
-                            except Exception as e:
-                                # Blindaje extra: si algo inesperado falla procesando
-                                # esta referencia puntual (no la búsqueda en sí, que
-                                # ya tiene su propio manejo, sino algo en este bloque),
-                                # se registra y se sigue con las demás en vez de que
-                                # toda la corrida se caiga en silencio.
-                                lista_resultados.append({
-                                    "Referencia_Original": ref_actual, "Primary_DI_Number": "Error de red (reintentar)",
-                                    "Nombre_Empresa_FDA": f"Error inesperado: {e}", "Codigo_GMDN": "Error de red",
-                                    "Definicion_GMDN": "Error de red", "Estado_GMDN": "Error de red",
-                                    "Issuing_Agency": "Error de red"
-                                })
-                                completados += 1
-
-                    texto_estado.empty(); barra_custom.empty()
-                    st.success(f"✨ ¡Completado! ({int(time.time()-inicio_tiempo)}s)")
-                    _disparar_notificacion_navegador(
-                        "NexusCore — AccessGudid completado",
-                        f"Terminó la extracción de {total_refs} referencia(s)."
-                    )
-                    registrar_log(st.session_state["usuario_activo_real"], f"Extracción masiva AccessGudid ({total_refs} refs)", len(lista_resultados))
-                    # Guarda lo que quedó pendiente desde el último checkpoint
-                    filas_pendientes_gudid = lista_resultados[indice_guardado_gudid:]
-                    if filas_pendientes_gudid:
-                        guardar_resultados_accessgudid(
-                            st.session_state["usuario_activo_real"], filas_pendientes_gudid,
-                            nombre_hoja=nombre_hoja_gudid
+                        texto_estado.empty(); barra_custom.empty()
+                        st.success(f"✨ ¡Completado! ({int(time.time()-inicio_tiempo)}s)")
+                        _disparar_notificacion_navegador(
+                            "NexusCore — AccessGudid completado",
+                            f"Terminó la extracción de {total_refs} referencia(s)."
                         )
-
-                    df_final = pd.DataFrame(lista_resultados)
-                    output = io.BytesIO()
-                    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-                        df_final.to_excel(writer, index=False)
-                    st.download_button(
-                        label="📥 Descargar Excel (AccessGudid)",
-                        data=output.getvalue(),
-                        file_name="resultados_fda.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True, key="dl_gudid"
-                    )
-            elif not archivo_cargado:
-                st.info("👈 Sube un archivo para activar la monitorización.")
-
-        # ──────────────────────────────────────────────
-        # COLUMNA DERECHA: EUDAMED (UE)
-        # ──────────────────────────────────────────────
-        with col_eudamed:
-            st.markdown('<div class="col-extraccion-titulo eudamed">🌍 Eudamed (Unión Europea)</div>', unsafe_allow_html=True)
-            st.caption("Usa navegador automatizado: ~10-20s por referencia.")
-
-            archivo_eudamed = st.file_uploader(
-                "Sube tu archivo de Excel (.xlsx)", type=["xlsx"], key="uploader_eudamed"
-            )
-            limite_eudamed = limite_resultados_compartido
-
-            if archivo_eudamed is not None:
-                if archivo_eudamed.name != st.session_state.get("eudamed_archivo_nombre", ""):
-                    st.session_state["eudamed_archivo_bytes"]  = archivo_eudamed.read()
-                    st.session_state["eudamed_archivo_nombre"] = archivo_eudamed.name
-                    st.session_state["eudamed_iniciar"]        = False
-
-            hay_archivo_eu = st.session_state.get("eudamed_archivo_bytes") is not None
-
-            reanudar_eudamed = st.checkbox(
-                "🔄 Reanudar una corrida interrumpida (en vez de empezar de cero)",
-                key="chk_reanudar_eudamed",
-                help="Si una corrida se cortó (por ejemplo, por un corte de red o el navegador "
-                     "automatizado cerrándose), usa esto para continuar solo con lo que falte, sin "
-                     "repetir lo que ya se guardó. Como cada referencia tarda 10-20s, esto ahorra "
-                     "mucho tiempo en corridas largas."
-            )
-            nombre_hoja_a_reanudar_eu = None
-            if reanudar_eudamed:
-                try:
-                    hoja_registro_eu = _obtener_o_crear_hoja(NOMBRE_HOJA_REGISTRO_PESTANAS, ENCABEZADOS_REGISTRO_PESTANAS)
-                    registros_eudamed_disponibles = [
-                        r for r in hoja_registro_eu.get_all_records() if r.get("Tipo") == "Eudamed"
-                    ]
-                except Exception:
-                    registros_eudamed_disponibles = []
-
-                if registros_eudamed_disponibles:
-                    nombres_disponibles_eu = [r["NombrePestaña"] for r in registros_eudamed_disponibles][::-1]
-                    nombre_hoja_a_reanudar_eu = st.selectbox(
-                        "¿Cuál corrida quieres reanudar? (la más reciente aparece primero)",
-                        nombres_disponibles_eu,
-                        key="select_reanudar_eudamed"
-                    )
-                    st.caption(
-                        "Sube el MISMO archivo de Excel original completo (con todas las referencias) — "
-                        "se va a comparar contra lo que ya está guardado en esa pestaña, y solo se "
-                        "procesará lo que falte o lo que haya quedado marcado como 'Error de navegador'."
-                    )
-                else:
-                    st.info("No hay ninguna corrida de Eudamed registrada todavía para reanudar.")
-                    reanudar_eudamed = False
-
-            en_uso_eu, usuario_en_uso_eu, hora_inicio_eu = _obtener_estado_eudamed()
-            if en_uso_eu:
-                minutos_en_uso = int((datetime.datetime.now() - hora_inicio_eu).total_seconds() / 60) if hora_inicio_eu else 0
-                st.warning(
-                    f"🔴 Eudamed está siendo usado ahora mismo por **{usuario_en_uso_eu or 'otro usuario'}** "
-                    f"(empezó hace ~{minutos_en_uso} min). Para no saturar el servidor, espera a que termine "
-                    "antes de iniciar otra extracción."
-                )
-
-            if st.button(
-                "🔄 Reanudar Extracción Eudamed" if reanudar_eudamed else "🌍 Iniciar Extracción Eudamed",
-                disabled=(not hay_archivo_eu) or en_uso_eu,
-                use_container_width=True,
-                key="btn_iniciar_eudamed"
-            ):
-                st.session_state["eudamed_iniciar"] = True
-                st.rerun()
-
-            contenedor_eudamed = st.container()
-
-            if st.session_state.get("eudamed_iniciar") and hay_archivo_eu:
-                st.session_state["eudamed_iniciar"] = False
-
-                with contenedor_eudamed:
-                    # Re-chequeo del semáforo justo antes de empezar (por si dos
-                    # personas le dieron clic casi al mismo tiempo, antes de que
-                    # el botón se deshabilitara para la otra persona).
-                    en_uso_eu_check, usuario_en_uso_eu_check, _ = _obtener_estado_eudamed()
-                    if en_uso_eu_check:
-                        st.error(
-                            f"🔴 {usuario_en_uso_eu_check or 'Otro usuario'} acaba de iniciar una extracción "
-                            "de Eudamed justo ahora. Espera a que termine antes de intentar de nuevo."
-                        )
-                        st.stop()
-
-                    try:
-                        bytes_data_eu = st.session_state["eudamed_archivo_bytes"]
-                        df_eu = pd.read_excel(io.BytesIO(bytes_data_eu), header=None, dtype=str)
-                        df_eu[0] = df_eu[0].astype(str).str.strip()
-                        referencias_eu = [r for r in df_eu[0].tolist() if r and r != "nan"]
-                        total_refs_eu  = len(referencias_eu)
-                    except Exception as e:
-                        st.error(f"Error al abrir el archivo de Excel: {e}")
-                        st.stop()
-
-                    _marcar_estado_eudamed(True, usuario=st.session_state["usuario_activo_real"])
-
-                    # cantidad_previamente_completadas_eu / total_refs_original_eu:
-                    # igual que en AccessGudid, sirven solo para que el contador en
-                    # pantalla muestre el avance REAL acumulado (incluyendo lo ya
-                    # guardado en una corrida anterior) en vez de reiniciar
-                    # visualmente en 0 cada vez que se reanuda.
-                    if reanudar_eudamed and nombre_hoja_a_reanudar_eu:
-                        nombre_hoja_eudamed = nombre_hoja_a_reanudar_eu
-                        try:
-                            hoja_existente_eu = _obtener_o_crear_hoja(
-                                nombre_hoja_eudamed,
-                                ["Fecha", "Usuario", "Referencia_Original", "Codigo_UDI_DI",
-                                 "Agencia_Emisora", "Nombre_Dispositivo", "Fabricante",
-                                 "Referencia_Eudamed", "Nota_Revision", "Debug_Texto_Detalle"]
+                        registrar_log(st.session_state["usuario_activo_real"], f"Estándar semántico — extracción AccessGudid ({total_refs} refs)", len(lista_resultados))
+                        # Guarda lo que quedó pendiente desde el último checkpoint
+                        filas_pendientes_gudid = lista_resultados[indice_guardado_gudid:]
+                        if filas_pendientes_gudid:
+                            guardar_resultados_accessgudid(
+                                st.session_state["usuario_activo_real"], filas_pendientes_gudid,
+                                nombre_hoja=nombre_hoja_gudid
                             )
-                            # OJO: sin 'numericise_ignore', gspread convierte
-                            # referencias que parecen números a float/int -- eso
-                            # rompía la comparación contra el Excel (visto antes
-                            # con AccessGudid, mismo riesgo acá).
-                            filas_existentes_eu = hoja_existente_eu.get_all_records(numericise_ignore=['all'])
-                        except Exception as e:
-                            _marcar_estado_eudamed(False)
-                            st.error(f"No se pudo leer la pestaña a reanudar: {e}")
-                            st.stop()
 
-                        refs_para_reintentar_eu = {
-                            str(f.get("Referencia_Original", "")).strip() for f in filas_existentes_eu
-                            if str(f.get("Codigo_UDI_DI", "")).startswith("Error de navegador")
-                        }
-                        refs_ya_completas_eu = {
-                            str(f.get("Referencia_Original", "")).strip() for f in filas_existentes_eu
-                        } - refs_para_reintentar_eu
+                        df_final = pd.DataFrame(lista_resultados)
+                        output = io.BytesIO()
+                        with pd.ExcelWriter(output, engine='openpyxl') as writer:
+                            df_final.to_excel(writer, index=False)
+                        st.download_button(
+                            label="📥 Descargar Excel (AccessGudid)",
+                            data=output.getvalue(),
+                            file_name="resultados_fda.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True, key="dl_gudid"
+                        )
+                elif not archivo_cargado:
+                    st.info("👈 Sube un archivo para activar la monitorización.")
 
-                        referencias_eu = [
-                            r for r in referencias_eu if str(r).strip() not in refs_ya_completas_eu
+            # ──────────────────────────────────────────────
+            # COLUMNA DERECHA: EUDAMED (UE)
+            # ──────────────────────────────────────────────
+            with col_eudamed:
+                st.markdown('<div class="col-extraccion-titulo eudamed">🌍 Eudamed (Unión Europea)</div>', unsafe_allow_html=True)
+                st.caption("Usa navegador automatizado: ~10-20s por referencia.")
+
+                archivo_eudamed = st.file_uploader(
+                    "Sube tu archivo de Excel (.xlsx)", type=["xlsx"], key="uploader_eudamed"
+                )
+                limite_eudamed = limite_resultados_compartido
+
+                if archivo_eudamed is not None:
+                    if archivo_eudamed.name != st.session_state.get("eudamed_archivo_nombre", ""):
+                        st.session_state["eudamed_archivo_bytes"]  = archivo_eudamed.read()
+                        st.session_state["eudamed_archivo_nombre"] = archivo_eudamed.name
+                        st.session_state["eudamed_iniciar"]        = False
+
+                hay_archivo_eu = st.session_state.get("eudamed_archivo_bytes") is not None
+
+                reanudar_eudamed = st.checkbox(
+                    "🔄 Reanudar una corrida interrumpida (en vez de empezar de cero)",
+                    key="chk_reanudar_eudamed",
+                    help="Si una corrida se cortó (por ejemplo, por un corte de red o el navegador "
+                         "automatizado cerrándose), usa esto para continuar solo con lo que falte, sin "
+                         "repetir lo que ya se guardó. Como cada referencia tarda 10-20s, esto ahorra "
+                         "mucho tiempo en corridas largas."
+                )
+                nombre_hoja_a_reanudar_eu = None
+                if reanudar_eudamed:
+                    try:
+                        hoja_registro_eu = _obtener_o_crear_hoja(NOMBRE_HOJA_REGISTRO_PESTANAS, ENCABEZADOS_REGISTRO_PESTANAS)
+                        registros_eudamed_disponibles = [
+                            r for r in hoja_registro_eu.get_all_records() if r.get("Tipo") == "Eudamed"
                         ]
-                        total_refs_eu = len(referencias_eu)
+                    except Exception:
+                        registros_eudamed_disponibles = []
 
-                        cantidad_previamente_completadas_eu = len(refs_ya_completas_eu)
-                        total_refs_original_eu = cantidad_previamente_completadas_eu + total_refs_eu
-
-                        st.success(
-                            f"📋 Reanudando '{nombre_hoja_eudamed}': {cantidad_previamente_completadas_eu} "
-                            f"referencia(s) ya lista(s) de {total_refs_original_eu} totales · "
-                            f"{total_refs_eu} pendiente(s) por procesar."
+                    if registros_eudamed_disponibles:
+                        nombres_disponibles_eu = [r["NombrePestaña"] for r in registros_eudamed_disponibles][::-1]
+                        nombre_hoja_a_reanudar_eu = st.selectbox(
+                            "¿Cuál corrida quieres reanudar? (la más reciente aparece primero)",
+                            nombres_disponibles_eu,
+                            key="select_reanudar_eudamed"
                         )
-                        if total_refs_eu == 0:
-                            st.info("🎉 No queda nada pendiente — esta corrida ya estaba completa.")
-                            _marcar_estado_eudamed(False)
-                            st.stop()
+                        st.caption(
+                            "Sube el MISMO archivo de Excel original completo (con todas las referencias) — "
+                            "se va a comparar contra lo que ya está guardado en esa pestaña, y solo se "
+                            "procesará lo que falte o lo que haya quedado marcado como 'Error de navegador'."
+                        )
                     else:
-                        cantidad_previamente_completadas_eu = 0
-                        total_refs_original_eu = total_refs_eu
-                        st.success(f"📋 Referencias encontradas: {total_refs_eu}")
-                        _ejecutar_limpieza_pestanas_resultado()
-                        nombre_hoja_eudamed = _generar_nombre_pestana_resultado("Eudamed", total_refs_eu)
-                        _registrar_pestana_resultado(
-                            nombre_hoja_eudamed, st.session_state["usuario_activo_real"], "Eudamed", total_refs_eu
-                        )
-                    st.caption(
-                        f"💾 Esta corrida se está guardando en la pestaña '{nombre_hoja_eudamed}' de tu Google "
-                        "Sheet (se elimina sola a las 72h — descarga el Excel si quieres conservarla más tiempo)."
+                        st.info("No hay ninguna corrida de Eudamed registrada todavía para reanudar.")
+                        reanudar_eudamed = False
+
+                en_uso_eu, usuario_en_uso_eu, hora_inicio_eu = _obtener_estado_eudamed()
+                if en_uso_eu:
+                    minutos_en_uso = int((datetime.datetime.now() - hora_inicio_eu).total_seconds() / 60) if hora_inicio_eu else 0
+                    st.warning(
+                        f"🔴 Eudamed está siendo usado ahora mismo por **{usuario_en_uso_eu or 'otro usuario'}** "
+                        f"(empezó hace ~{minutos_en_uso} min). Para no saturar el servidor, espera a que termine "
+                        "antes de iniciar otra extracción."
                     )
 
-                    texto_estado_eu  = st.empty()
-                    barra_eu         = st.empty()
-                    tabla_viva_eu    = st.empty()
-                    lista_resultados_eu = []
-                    inicio_tiempo_eu = time.time()
+                if st.button(
+                    "🔄 Reanudar Extracción Eudamed" if reanudar_eudamed else "🌍 Iniciar Extracción Eudamed",
+                    disabled=(not hay_archivo_eu) or en_uso_eu,
+                    use_container_width=True,
+                    key="btn_iniciar_eudamed"
+                ):
+                    st.session_state["eudamed_iniciar"] = True
+                    st.rerun()
 
-                    # Guardado progresivo también para Eudamed: cada 25
-                    # referencias se hace un checkpoint síncrono en Sheets, así
-                    # si el proceso se corta a mitad de camino (recuerda que
-                    # aquí cada referencia tarda 10-20s, así que una corrida de
-                    # varias horas es más probable), no se pierde todo el avance.
-                    INTERVALO_GUARDADO_EUDAMED = 25
-                    indice_guardado_eudamed = 0
+                contenedor_eudamed = st.container()
 
-                    def actualizar_barra_eu(pct):
-                        barra_eu.markdown(
-                            f'<div class="prog-wrap"><div class="prog-bar" style="width:{pct}%;"></div></div>',
-                            unsafe_allow_html=True
-                        )
+                if st.session_state.get("eudamed_iniciar") and hay_archivo_eu:
+                    st.session_state["eudamed_iniciar"] = False
 
-                    driver_eu = None
-                    try:
-                        with st.spinner("Abriendo navegador automatizado..."):
-                            driver_eu = _crear_driver_eudamed()
-                    except Exception as e:
-                        _marcar_estado_eudamed(False)
-                        st.error("No se pudo iniciar el navegador automatizado para Eudamed.")
-                        st.code(str(e))
-                        st.info(
-                            "Revisa que 'packages.txt' tenga 'chromium' y 'chromium-driver', "
-                            "y que 'selenium' esté en requirements.txt."
-                        )
-                        st.stop()
-
-                    try:
-                        for idx, ref in enumerate(referencias_eu):
-                            transcurrido = time.time() - inicio_tiempo_eu
-                            if idx > 0:
-                                promedio = transcurrido / idx
-                                restante = promedio * (total_refs_eu - idx)
-                                texto_tiempo = f" | ⏱ ~{int(restante)}s restantes"
-                            else:
-                                texto_tiempo = ""
-
-                            # Igual que en AccessGudid: el contador muestra el
-                            # avance REAL acumulado (lo de corridas anteriores +
-                            # esta sesión), no solo lo de la lista ya filtrada --
-                            # así nunca parece que "volvió a empezar desde 0"
-                            # cuando se está reanudando.
-                            texto_estado_eu.info(
-                                f"⏳ {cantidad_previamente_completadas_eu + idx + 1}/{total_refs_original_eu} "
-                                f"totales (esta sesión: {idx+1}/{total_refs_eu}) | 🔍 {ref}{texto_tiempo}"
+                    with contenedor_eudamed:
+                        # Re-chequeo del semáforo justo antes de empezar (por si dos
+                        # personas le dieron clic casi al mismo tiempo, antes de que
+                        # el botón se deshabilitara para la otra persona).
+                        en_uso_eu_check, usuario_en_uso_eu_check, _ = _obtener_estado_eudamed()
+                        if en_uso_eu_check:
+                            st.error(
+                                f"🔴 {usuario_en_uso_eu_check or 'Otro usuario'} acaba de iniciar una extracción "
+                                "de Eudamed justo ahora. Espera a que termine antes de intentar de nuevo."
                             )
-                            actualizar_barra_eu(int(idx / total_refs_eu * 100))
-
-                            try:
-                                filas_ref = _procesar_referencia_eudamed(
-                                    driver_eu, ref, primera_vez=(idx == 0),
-                                    limite_resultados=limite_eudamed
-                                )
-                            except Exception as e:
-                                filas_ref = [{
-                                    "Referencia_Original": ref,
-                                    "Codigo_UDI_DI":       "Error de navegador",
-                                    "Agencia_Emisora":     "Error",
-                                    "Nombre_Dispositivo":  "Error",
-                                    "Fabricante":          f"Error: {_mensaje_error_limpio(e)}",
-                                }]
-
-                            lista_resultados_eu.extend(filas_ref)
-                            actualizar_barra_eu(int((idx + 1) / total_refs_eu * 100))
-                            tabla_viva_eu.dataframe(pd.DataFrame(lista_resultados_eu), use_container_width=True, height=260)
-
-                            # Checkpoint síncrono periódico (ver nota arriba).
-                            if (idx + 1) % INTERVALO_GUARDADO_EUDAMED == 0:
-                                filas_nuevas_eu = lista_resultados_eu[indice_guardado_eudamed:]
-                                if filas_nuevas_eu:
-                                    guardar_resultados_eudamed(
-                                        st.session_state["usuario_activo_real"], filas_nuevas_eu,
-                                        nombre_hoja=nombre_hoja_eudamed
-                                    )
-                                    indice_guardado_eudamed = len(lista_resultados_eu)
-
-                    finally:
-                        if driver_eu is not None:
-                            try:
-                                driver_eu.quit()
-                            except Exception:
-                                pass
-                        _marcar_estado_eudamed(False)
-
-                    texto_estado_eu.empty()
-                    barra_eu.empty()
-                    st.success(f"✨ ¡Completado! ({int(time.time()-inicio_tiempo_eu)}s)")
-                    _disparar_notificacion_navegador(
-                        "NexusCore — Eudamed completado",
-                        f"Terminó la extracción de {total_refs_eu} referencia(s)."
-                    )
-
-                    st.session_state["eudamed_archivo_bytes"]  = None
-                    st.session_state["eudamed_archivo_nombre"] = ""
-
-                    registrar_log(
-                        st.session_state["usuario_activo_real"],
-                        f"Extracción masiva Eudamed ({total_refs_eu} refs)",
-                        len(lista_resultados_eu)
-                    )
-                    # Guarda lo que quedó pendiente desde el último checkpoint
-                    filas_pendientes_eu = lista_resultados_eu[indice_guardado_eudamed:]
-                    if filas_pendientes_eu:
-                        guardar_resultados_eudamed(
-                            st.session_state["usuario_activo_real"], filas_pendientes_eu,
-                            nombre_hoja=nombre_hoja_eudamed
-                        )
-
-                    df_final_eu = pd.DataFrame(lista_resultados_eu)
-                    output_eu   = io.BytesIO()
-                    with pd.ExcelWriter(output_eu, engine='openpyxl') as writer:
-                        df_final_eu.to_excel(writer, index=False)
-                    st.download_button(
-                        label="📥 Descargar Excel (Eudamed)",
-                        data=output_eu.getvalue(),
-                        file_name="resultados_eudamed.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True, key="dl_eudamed"
-                    )
-            elif not hay_archivo_eu:
-                st.info("👈 Sube un archivo para activar la monitorización.")
-
-        st.markdown("<br>", unsafe_allow_html=True)
-        st.markdown(
-            '<div class="col-extraccion-titulo">📄 Buscar códigos en tus propios documentos</div>',
-            unsafe_allow_html=True
-        )
-        st.caption(
-            "Para cuando ya tienes un dossier, certificado o ficha técnica (escaneado, con OCR, "
-            "o 100% digital) que probablemente ya trae el código UDI-DI y la agencia emisora. Sube "
-            "el/los documento(s) PDF junto con tu Excel de referencias (mismo formato de siempre — "
-            "una referencia por fila) y se arma un consolidado con lo que sí se encuentre. Lo que no "
-            "aparezca en los documentos, lo completas manualmente o con Extracción Masiva."
-        )
-
-        col_docs_refs, col_docs_pdfs = st.columns(2)
-        with col_docs_refs:
-            archivo_refs_docs = st.file_uploader(
-                "Excel con las referencias a buscar (.xlsx)", type=["xlsx"], key="uploader_refs_busqueda_docs"
-            )
-            archivo_avance_docs = st.file_uploader(
-                "Avance anterior (opcional) — el Excel que ya te dio esta misma herramienta antes",
-                type=["xlsx"], key="uploader_avance_busqueda_docs",
-                help="Si ya corriste esto antes y se cortó a mitad de camino (o quieres agregar más "
-                     "documentos), sube aquí el Excel que descargaste la vez anterior. Las referencias "
-                     "que ya tienen un código real NO se vuelven a buscar -- solo se procesan las que "
-                     "sigan pendientes, y al final se combinan ambos resultados."
-            )
-        with col_docs_pdfs:
-            archivos_pdf_docs = st.file_uploader(
-                "Documento(s) PDF donde buscar", type=["pdf"], accept_multiple_files=True,
-                key="uploader_pdfs_busqueda_docs"
-            )
-
-        if st.button(
-            "📋 Cargar y verificar documentos",
-            disabled=(not archivos_pdf_docs),
-            use_container_width=True, key="btn_verificar_docs"
-        ):
-            st.caption(
-                "Esto solo lee el texto de cada PDF para confirmar qué tan bien se puede extraer -- "
-                "todavía no busca las referencias ni llama a Gemini, así que es rápido y no gasta cuota."
-            )
-            for archivo_pdf_v in archivos_pdf_docs:
-                bytes_v = archivo_pdf_v.read()
-                texto_v = _extraer_texto_pdf(bytes_v)
-                archivo_pdf_v.seek(0)  # para que el botón de abajo lo pueda volver a leer
-                if len(texto_v) >= 200 and _texto_pdf_es_confiable(texto_v):
-                    st.success(
-                        f"✔ **{archivo_pdf_v.name}** — {len(texto_v):,} caracteres de texto extraídos. "
-                        f"Vista previa: _{texto_v[:180]}..._"
-                    )
-                elif len(texto_v) >= 200:
-                    st.warning(
-                        f"⚠ **{archivo_pdf_v.name}** — se extrajeron {len(texto_v):,} caracteres, pero una "
-                        "buena parte parece corrupta/ilegible (probablemente una fuente incrustada sin mapa "
-                        "de caracteres válido). Se tratará como escaneado: Gemini lo leerá directamente como "
-                        f"imagen. Vista previa de lo extraído: _{texto_v[:180]}..._"
-                    )
-                else:
-                    st.warning(
-                        f"⚠ **{archivo_pdf_v.name}** — muy poco texto extraíble ({len(texto_v)} caracteres). "
-                        "Se tratará como escaneado: Gemini lo leerá directamente como imagen (más lento y "
-                        "sujeto al límite de cuota gratuita, ~20 peticiones/min)."
-                    )
-
-        if st.button(
-            "🔍 Buscar códigos en documentos",
-            disabled=(archivo_refs_docs is None or not archivos_pdf_docs),
-            use_container_width=True, key="btn_buscar_codigos_docs"
-        ):
-            try:
-                df_refs_docs = pd.read_excel(io.BytesIO(archivo_refs_docs.read()), header=None, dtype=str)
-                df_refs_docs[0] = df_refs_docs[0].astype(str).str.strip()
-                referencias_docs = [r for r in df_refs_docs[0].tolist() if r and r != "nan"]
-            except Exception as e:
-                st.error(f"Error al abrir el archivo de Excel: {e}")
-                st.stop()
-
-            if not referencias_docs:
-                st.warning("El Excel de referencias parece estar vacío.")
-                st.stop()
-
-            # encontrados_por_ref: referencia -> mejor coincidencia encontrada hasta
-            # ahora (se recorre un documento a la vez; si una referencia ya se
-            # encontró en un documento anterior, no se sobreescribe con un
-            # 'no encontrado' de un documento posterior — solo se actualiza si el
-            # documento nuevo SÍ trae dato y el anterior no lo tenía).
-            encontrados_por_ref = {}
-
-            # Si se subió un Excel de "avance anterior", se precargan sus
-            # resultados y se recorta la lista de referencias a buscar: solo
-            # se procesan las que TODAVÍA no tienen un código real (ni
-            # siquiera se gasta tiempo/cuota re-intentando las que ya
-            # quedaron resueltas en una corrida previa).
-            referencias_a_procesar = referencias_docs
-            if archivo_avance_docs is not None:
-                try:
-                    df_avance = pd.read_excel(io.BytesIO(archivo_avance_docs.read()), dtype=str).fillna("")
-                    columnas_esperadas = {"Referencia_Original", "Codigo_UDI_DI", "Agencia_Emisora", "Contexto", "Documento_Fuente"}
-                    if not columnas_esperadas.issubset(set(df_avance.columns)):
-                        st.warning(
-                            "⚠ El archivo de avance no tiene las columnas esperadas de esta herramienta "
-                            "-- se ignora y se busca desde cero."
-                        )
-                    else:
-                        refs_ya_resueltas = 0
-                        for _, fila_avance in df_avance.iterrows():
-                            ref = str(fila_avance.get("Referencia_Original", "")).strip()
-                            codigo_prev = str(fila_avance.get("Codigo_UDI_DI", "")).strip()
-                            if not ref:
-                                continue
-                            tiene_codigo_real = codigo_prev and codigo_prev not in (
-                                "No encontrado en documentos",
-                            ) and not codigo_prev.startswith("⚠")
-                            if tiene_codigo_real:
-                                encontrados_por_ref[ref] = {
-                                    "Referencia_Original": ref,
-                                    "Codigo_UDI_DI":        codigo_prev,
-                                    "Agencia_Emisora":      str(fila_avance.get("Agencia_Emisora", "")).strip(),
-                                    "Contexto":             str(fila_avance.get("Contexto", "")).strip(),
-                                    "Documento_Fuente":     str(fila_avance.get("Documento_Fuente", "")).strip(),
-                                }
-                                refs_ya_resueltas += 1
-                        referencias_a_procesar = [r for r in referencias_docs if r not in encontrados_por_ref]
-                        st.success(
-                            f"📋 Avance cargado: {refs_ya_resueltas} referencia(s) ya tenían código y se "
-                            f"omiten. Quedan {len(referencias_a_procesar)} pendiente(s) por buscar en "
-                            "los documentos de esta corrida."
-                        )
-                        if not referencias_a_procesar:
-                            st.info("🎉 No queda ninguna referencia pendiente — el avance anterior ya estaba completo.")
                             st.stop()
-                except Exception as e:
-                    st.warning(f"⚠ No se pudo leer el archivo de avance ({e}) -- se busca desde cero.")
 
-            texto_estado_docs = st.empty()
-            barra_docs = st.empty()
+                        try:
+                            bytes_data_eu = st.session_state["eudamed_archivo_bytes"]
+                            df_eu = pd.read_excel(io.BytesIO(bytes_data_eu), header=None, dtype=str)
+                            df_eu[0] = df_eu[0].astype(str).str.strip()
+                            referencias_eu = [r for r in df_eu[0].tolist() if r and r != "nan"]
+                            total_refs_eu  = len(referencias_eu)
+                        except Exception as e:
+                            st.error(f"Error al abrir el archivo de Excel: {e}")
+                            st.stop()
 
-            for idx_doc, archivo_pdf in enumerate(archivos_pdf_docs):
-                texto_estado_docs.info(f"⏳ Leyendo documento {idx_doc+1}/{len(archivos_pdf_docs)}: {archivo_pdf.name}")
-                barra_docs.markdown(
-                    f'<div class="prog-wrap"><div class="prog-bar" style="width:{int(idx_doc/len(archivos_pdf_docs)*100)}%;"></div></div>',
-                    unsafe_allow_html=True
-                )
-                try:
-                    bytes_pdf_doc = archivo_pdf.read()
-                    texto_pdf_doc = _extraer_texto_pdf(bytes_pdf_doc)
-                    # Si salió muy poco texto, es probable que sea un escaneo sin
-                    # capa de texto (o con un OCR pobre) — se manda el PDF directo
-                    # a Gemini para que lo lea como imagen, igual que con remisiones.
-                    pdf_bytes_para_gemini = bytes_pdf_doc if (
-                        len(texto_pdf_doc) < 200 or not _texto_pdf_es_confiable(texto_pdf_doc)
-                    ) else None
+                        _marcar_estado_eudamed(True, usuario=st.session_state["usuario_activo_real"])
 
-                    resultados_doc, advertencias_doc = _buscar_codigos_udi_en_documento(
-                        texto_pdf_doc, referencias_a_procesar, pdf_bytes=pdf_bytes_para_gemini,
-                        avisar_progreso=lambda msg, _n=archivo_pdf.name, _i=idx_doc, _t=len(archivos_pdf_docs): (
-                            texto_estado_docs.info(f"⏳ Documento {_i+1}/{_t}: {_n} — {msg}")
-                        )
-                    )
-                    for adv in advertencias_doc:
-                        st.warning(f"⚠ '{archivo_pdf.name}': {adv}")
-
-                    for r in resultados_doc:
-                        ref = str(r.get("referencia", "")).strip()
-                        if not ref:
-                            continue
-                        codigo = str(r.get("codigo_udi_di", "")).strip()
-                        encontrado = bool(r.get("encontrado"))
-                        ya_tenia = encontrados_por_ref.get(ref)
-                        # Prioridad al guardar: un resultado con código real >
-                        # uno 'encontrado pero sin código' > nada todavía. Así
-                        # un documento posterior con mejor dato no se pisa por
-                        # uno anterior más pobre, pero tampoco al revés.
-                        tiene_codigo_nuevo = encontrado and codigo
-                        ya_tenia_codigo = ya_tenia and ya_tenia.get("Codigo_UDI_DI")
-                        if tiene_codigo_nuevo and not ya_tenia_codigo:
-                            encontrados_por_ref[ref] = {
-                                "Referencia_Original": ref,
-                                "Codigo_UDI_DI":        codigo,
-                                "Agencia_Emisora":      str(r.get("agencia_emisora", "")).strip(),
-                                "Contexto":             str(r.get("contexto", "")).strip(),
-                                "Documento_Fuente":     archivo_pdf.name,
-                            }
-                        elif encontrado and not codigo and not ya_tenia:
-                            # Se encontró la referencia en el documento, pero no
-                            # se pudo identificar un código UDI-DI cerca -- se
-                            # deja constancia con el contexto crudo para que el
-                            # usuario lo revise a mano, en vez de decir "no
-                            # encontrado" (que sería engañoso: sí está, solo
-                            # que sin código legible).
-                            encontrados_por_ref[ref] = {
-                                "Referencia_Original": ref,
-                                "Codigo_UDI_DI":        "",
-                                "Agencia_Emisora":      "",
-                                "Contexto":             str(r.get("contexto", "")).strip(),
-                                "Documento_Fuente":     archivo_pdf.name,
-                            }
-                except Exception as e:
-                    st.warning(f"⚠ No se pudo procesar '{archivo_pdf.name}': {e}")
-
-                # Pausa corta entre documentos para no chocar con el límite de
-                # peticiones por minuto de Gemini (mismo criterio que en las
-                # otras funciones de IA de esta app).
-                if idx_doc < len(archivos_pdf_docs) - 1:
-                    time.sleep(2)
-
-            texto_estado_docs.empty()
-            barra_docs.empty()
-
-            filas_consolidado_docs = []
-            for ref in referencias_docs:
-                if ref in encontrados_por_ref:
-                    fila = dict(encontrados_por_ref[ref])
-                    if not fila["Codigo_UDI_DI"]:
-                        fila["Codigo_UDI_DI"] = "⚠ Encontrado en documento, sin código legible — revisar contexto"
-                    filas_consolidado_docs.append(fila)
-                else:
-                    filas_consolidado_docs.append({
-                        "Referencia_Original": ref,
-                        "Codigo_UDI_DI":        "No encontrado en documentos",
-                        "Agencia_Emisora":      "",
-                        "Contexto":             "",
-                        "Documento_Fuente":     "",
-                    })
-
-            total_con_codigo_docs = sum(
-                1 for f in filas_consolidado_docs
-                if f["Codigo_UDI_DI"] not in ("No encontrado en documentos",)
-                and not f["Codigo_UDI_DI"].startswith("⚠")
-            )
-            total_solo_contexto_docs = sum(
-                1 for f in filas_consolidado_docs if f["Codigo_UDI_DI"].startswith("⚠")
-            )
-            st.success(
-                f"✨ Listo — {total_con_codigo_docs} de {len(referencias_docs)} referencia(s) con código "
-                f"encontrado" + (f" (+ {total_solo_contexto_docs} encontrada(s) sin código legible, revisar "
-                f"contexto)" if total_solo_contexto_docs else "") +
-                f" en los {len(archivos_pdf_docs)} documento(s) subido(s)."
-            )
-            _disparar_notificacion_navegador(
-                "NexusCore — Búsqueda en documentos completada",
-                f"{total_con_codigo_docs} de {len(referencias_docs)} referencia(s) con código encontrado."
-            )
-            df_consolidado_docs = pd.DataFrame(filas_consolidado_docs)
-            st.dataframe(df_consolidado_docs, use_container_width=True, height=300)
-
-            output_docs = io.BytesIO()
-            with pd.ExcelWriter(output_docs, engine='openpyxl') as writer:
-                df_consolidado_docs.to_excel(writer, index=False)
-            st.download_button(
-                label="📥 Descargar Excel (Códigos encontrados en documentos)",
-                data=output_docs.getvalue(),
-                file_name="codigos_udi_desde_documentos.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True, key="dl_codigos_docs"
-            )
-            registrar_log(
-                st.session_state["usuario_activo_real"],
-                f"Búsqueda de códigos UDI en {len(archivos_pdf_docs)} documento(s) ({len(referencias_docs)} refs)",
-                total_encontrados_docs
-            )
-
-    # ==========================================================
-    # VISTA 2-C: DOCUMENTACIÓN POST-VENTA
-    # ==========================================================
-    elif st.session_state["seccion_activa"] == "DocumentacionPostVenta":
-        st.markdown("<h3 style='color:#0b1d3a;'>📄 Documentación Post-Venta</h3>", unsafe_allow_html=True)
-        st.markdown(
-            "<p style='color:#475569;'>Sube un archivo .zip con la estructura "
-            "<b>Fabricante / Equipo / Referencia / archivos</b>. Las carpetas que no "
-            "existan en tu Google Drive se crean automáticamente; las que ya existan "
-            "se reutilizan (así puedes ir alimentando esto con nuevos fabricantes, "
-            "equipos o referencias sin duplicar nada).</p>",
-            unsafe_allow_html=True
-        )
-
-        carpeta_raiz_id = _obtener_id_carpeta_raiz_postventa()
-        if not carpeta_raiz_id:
-            st.error(
-                "No hay una carpeta de Google Drive configurada todavía. Agrega en "
-                "Settings → Secrets de Streamlit Cloud:\n\n"
-                "[drive]\nfolder_id = \"el-id-de-tu-carpeta-de-drive\""
-            )
-            st.info(
-                "Recuerda compartir esa carpeta (permiso Editor) con el correo de la "
-                "cuenta de servicio que aparece en tus Secrets, dentro de [gcp] → client_email."
-            )
-        else:
-            archivo_zip = st.file_uploader(
-                "Sube el archivo .zip con la documentación", type=["zip"], key="uploader_postventa"
-            )
-
-            if archivo_zip and st.button(
-                "📤 Procesar y subir a Drive", use_container_width=True, key="btn_procesar_postventa"
-            ):
-                try:
-                    bytes_zip = archivo_zip.read()
-                except Exception as e:
-                    st.error(f"No se pudo leer el archivo .zip: {e}")
-                    st.stop()
-
-                with st.spinner("Conectando con Google Drive..."):
-                    try:
-                        token = _obtener_token_drive()
-                    except Exception as e:
-                        st.error(f"No se pudo obtener acceso a Google Drive: {e}")
-                        st.stop()
-
-                with st.spinner("Procesando carpetas y subiendo archivos... esto puede tardar varios minutos si hay muchos documentos."):
-                    try:
-                        filas_resultado = _procesar_zip_postventa(bytes_zip, token, carpeta_raiz_id)
-                    except zipfile.BadZipFile:
-                        st.error("El archivo subido no es un .zip válido.")
-                        st.stop()
-                    except Exception as e:
-                        st.error(f"Ocurrió un error procesando el .zip: {e}")
-                        st.stop()
-
-                df_resultado = pd.DataFrame(filas_resultado)
-                total_subidos = (df_resultado["Estado"] == "✅ Subido").sum() if not df_resultado.empty else 0
-                total_conflictos = df_resultado["Estado"].str.contains("CONFLICTO", na=False).sum() if not df_resultado.empty else 0
-                total_errores = df_resultado["Estado"].str.contains("❌", na=False).sum() if not df_resultado.empty else 0
-                total_ignorados = df_resultado["Estado"].str.contains("Ignorado", na=False).sum() if not df_resultado.empty else 0
-
-                st.success(
-                    f"✨ Proceso terminado: {total_subidos} archivo(s) subido(s), "
-                    f"{total_conflictos} en conflicto, {total_errores} con error, "
-                    f"{total_ignorados} ignorado(s)."
-                )
-
-                if total_conflictos > 0:
-                    st.warning(
-                        f"⚠ Hay {total_conflictos} archivo(s) que ya existían en su referencia "
-                        "y NO se subieron (para no sobrescribir nada sin tu autorización). "
-                        "Revísalos en la tabla de abajo (estado 'CONFLICTO') y avísame cómo "
-                        "quieres que proceda con ellos."
-                    )
-
-                st.dataframe(df_resultado, use_container_width=True, height=350)
-
-                output_resumen = io.BytesIO()
-                with pd.ExcelWriter(output_resumen, engine='openpyxl') as writer:
-                    df_resultado.to_excel(writer, index=False)
-                st.download_button(
-                    label="📥 Descargar resumen en Excel",
-                    data=output_resumen.getvalue(),
-                    file_name="resumen_documentacion_postventa.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True
-                )
-
-                registrar_log(
-                    st.session_state["usuario_activo_real"],
-                    f"Carga de documentación post-venta ({total_subidos} archivos subidos, {total_conflictos} conflictos)",
-                    len(filas_resultado)
-                )
-            elif not archivo_zip:
-                st.info("👈 Sube tu archivo .zip para comenzar.")
-
-            st.markdown("<hr style='margin:32px 0;'>", unsafe_allow_html=True)
-            st.markdown(
-                "<h4 style='color:#0b1d3a;'>📋 Procesar Remisiones → Generar Carpetas Post-Venta</h4>",
-                unsafe_allow_html=True
-            )
-            st.markdown(
-                "<p style='color:#475569;'>Sube un .zip con tu carpeta de remisiones (PDF). Por cada "
-                "una, la IA extrae el pedido, la remisión y el cliente, e identifica los equipos de la "
-                "tabla. Antes de copiar nada, vas a poder revisar y desmarcar los documentos que NO "
-                "quieras incluir. Los archivos originales no se mueven ni se modifican, solo se copian "
-                f"dentro de una carpeta nueva por cliente, en <b>{NOMBRE_CARPETA_FINAL_POSTVENTA}</b>.</p>",
-                unsafe_allow_html=True
-            )
-
-            if "analisis_remisiones" not in st.session_state:
-                st.session_state["analisis_remisiones"] = None
-
-            archivo_zip_remisiones = st.file_uploader(
-                "Sube el .zip con las remisiones (PDF)", type=["zip"], key="uploader_remisiones"
-            )
-
-            if archivo_zip_remisiones and st.button(
-                "🔍 Analizar Remisiones", use_container_width=True, key="btn_analizar_remisiones"
-            ):
-                try:
-                    bytes_zip_rem = archivo_zip_remisiones.read()
-                except Exception as e:
-                    st.error(f"No se pudo leer el .zip: {e}")
-                    st.stop()
-
-                with st.spinner("Conectando con Google Drive..."):
-                    try:
-                        token_rem = _obtener_token_drive()
-                    except Exception as e:
-                        st.error(f"No se pudo obtener acceso a Google Drive: {e}")
-                        st.stop()
-
-                texto_estado_rem = st.empty()
-
-                def _avisar_progreso_remision(idx, total, nombre_archivo):
-                    texto_estado_rem.info(f"⏳ Analizando {idx+1}/{total}: {nombre_archivo}...")
-
-                with st.spinner("Analizando remisiones con IA (puede tardar varios minutos)..."):
-                    try:
-                        resultado_analisis = _analizar_zip_remisiones(
-                            bytes_zip_rem, token_rem, carpeta_raiz_id,
-                            callback_progreso=_avisar_progreso_remision
-                        )
-                    except zipfile.BadZipFile:
-                        st.error("El archivo subido no es un .zip válido.")
-                        st.stop()
-                    except Exception as e:
-                        st.error(f"Ocurrió un error analizando las remisiones: {e}")
-                        st.stop()
-
-                texto_estado_rem.empty()
-                st.session_state["analisis_remisiones"] = resultado_analisis
-                st.rerun()
-
-            elif not archivo_zip_remisiones:
-                st.info("👈 Sube tu .zip con las remisiones para comenzar.")
-
-            # ── Revisión de la selección (después de analizar, antes de copiar) ──
-            datos_analisis = st.session_state.get("analisis_remisiones")
-            if datos_analisis is not None:
-                grupos_rem = datos_analisis["grupos"]
-                informativas_rem = datos_analisis["informativas"]
-
-                if informativas_rem:
-                    st.warning(
-                        f"⚠ {len(informativas_rem)} caso(s) sin coincidencia o sin texto legible "
-                        "(no requieren selección, no se les puede copiar nada):"
-                    )
-                    st.dataframe(pd.DataFrame(informativas_rem), use_container_width=True)
-
-                if grupos_rem:
-                    st.markdown("##### ✅ Revisa qué documentos copiar por cada equipo encontrado")
-                    st.caption(
-                        "Por defecto están todos marcados. Desmarca los que NO quieras incluir en "
-                        "la carpeta final de ese cliente."
-                    )
-                    for grupo_rem in grupos_rem:
-                        with st.expander(
-                            f"📦 {grupo_rem['remision']} — {grupo_rem['cliente']} — "
-                            f"{grupo_rem['equipo']} ({grupo_rem['referencia']}) "
-                            f"· {len(grupo_rem['archivos_disponibles'])} documento(s)",
-                            expanded=True
-                        ):
-                            for archivo_rem in grupo_rem["archivos_disponibles"]:
-                                key_chk = f"chk_rem_{grupo_rem['id_grupo']}_{archivo_rem['id']}"
-                                if key_chk not in st.session_state:
-                                    st.session_state[key_chk] = True
-                                st.checkbox(archivo_rem["nombre"], key=key_chk)
-
-                    if st.button(
-                        "✅ Confirmar selección y copiar a Drive",
-                        use_container_width=True, key="btn_confirmar_copia_remisiones"
-                    ):
-                        with st.spinner("Conectando con Google Drive..."):
+                        # cantidad_previamente_completadas_eu / total_refs_original_eu:
+                        # igual que en AccessGudid, sirven solo para que el contador en
+                        # pantalla muestre el avance REAL acumulado (incluyendo lo ya
+                        # guardado en una corrida anterior) en vez de reiniciar
+                        # visualmente en 0 cada vez que se reanuda.
+                        if reanudar_eudamed and nombre_hoja_a_reanudar_eu:
+                            nombre_hoja_eudamed = nombre_hoja_a_reanudar_eu
                             try:
-                                token_copia_rem = _obtener_token_drive()
+                                hoja_existente_eu = _obtener_o_crear_hoja(
+                                    nombre_hoja_eudamed,
+                                    ["Fecha", "Usuario", "Referencia_Original", "Codigo_UDI_DI",
+                                     "Agencia_Emisora", "Nombre_Dispositivo", "Fabricante",
+                                     "Referencia_Eudamed", "Nota_Revision", "Debug_Texto_Detalle"]
+                                )
+                                # OJO: sin 'numericise_ignore', gspread convierte
+                                # referencias que parecen números a float/int -- eso
+                                # rompía la comparación contra el Excel (visto antes
+                                # con AccessGudid, mismo riesgo acá).
+                                filas_existentes_eu = hoja_existente_eu.get_all_records(numericise_ignore=['all'])
                             except Exception as e:
-                                st.error(f"No se pudo obtener acceso a Google Drive: {e}")
+                                _marcar_estado_eudamed(False)
+                                st.error(f"No se pudo leer la pestaña a reanudar: {e}")
                                 st.stop()
 
-                        with st.spinner("Copiando los documentos seleccionados..."):
-                            filas_copiados = _ejecutar_copia_seleccionada(
-                                token_copia_rem, carpeta_raiz_id, grupos_rem,
-                                obtener_seleccion_archivo=lambda gid, fid: st.session_state.get(
-                                    f"chk_rem_{gid}_{fid}", True
-                                )
+                            refs_para_reintentar_eu = {
+                                str(f.get("Referencia_Original", "")).strip() for f in filas_existentes_eu
+                                if str(f.get("Codigo_UDI_DI", "")).startswith("Error de navegador")
+                            }
+                            refs_ya_completas_eu = {
+                                str(f.get("Referencia_Original", "")).strip() for f in filas_existentes_eu
+                            } - refs_para_reintentar_eu
+
+                            referencias_eu = [
+                                r for r in referencias_eu if str(r).strip() not in refs_ya_completas_eu
+                            ]
+                            total_refs_eu = len(referencias_eu)
+
+                            cantidad_previamente_completadas_eu = len(refs_ya_completas_eu)
+                            total_refs_original_eu = cantidad_previamente_completadas_eu + total_refs_eu
+
+                            st.success(
+                                f"📋 Reanudando '{nombre_hoja_eudamed}': {cantidad_previamente_completadas_eu} "
+                                f"referencia(s) ya lista(s) de {total_refs_original_eu} totales · "
+                                f"{total_refs_eu} pendiente(s) por procesar."
+                            )
+                            if total_refs_eu == 0:
+                                st.info("🎉 No queda nada pendiente — esta corrida ya estaba completa.")
+                                _marcar_estado_eudamed(False)
+                                st.stop()
+                        else:
+                            cantidad_previamente_completadas_eu = 0
+                            total_refs_original_eu = total_refs_eu
+                            st.success(f"📋 Referencias encontradas: {total_refs_eu}")
+                            _ejecutar_limpieza_pestanas_resultado()
+                            nombre_hoja_eudamed = _generar_nombre_pestana_resultado("Eudamed", total_refs_eu)
+                            _registrar_pestana_resultado(
+                                nombre_hoja_eudamed, st.session_state["usuario_activo_real"], "Eudamed", total_refs_eu
+                            )
+                        st.caption(
+                            f"💾 Esta corrida se está guardando en la pestaña '{nombre_hoja_eudamed}' de tu Google "
+                            "Sheet (se elimina sola a las 72h — descarga el Excel si quieres conservarla más tiempo)."
+                        )
+
+                        texto_estado_eu  = st.empty()
+                        barra_eu         = st.empty()
+                        tabla_viva_eu    = st.empty()
+                        lista_resultados_eu = []
+                        inicio_tiempo_eu = time.time()
+
+                        # Guardado progresivo también para Eudamed: cada 25
+                        # referencias se hace un checkpoint síncrono en Sheets, así
+                        # si el proceso se corta a mitad de camino (recuerda que
+                        # aquí cada referencia tarda 10-20s, así que una corrida de
+                        # varias horas es más probable), no se pierde todo el avance.
+                        INTERVALO_GUARDADO_EUDAMED = 25
+                        indice_guardado_eudamed = 0
+
+                        def actualizar_barra_eu(pct):
+                            barra_eu.markdown(
+                                f'<div class="prog-wrap"><div class="prog-bar" style="width:{pct}%;"></div></div>',
+                                unsafe_allow_html=True
                             )
 
-                        filas_finales_rem = filas_copiados + informativas_rem
-                        df_rem = pd.DataFrame(filas_finales_rem)
-                        total_ok = df_rem["Estado"].str.contains("✅", na=False).sum() if not df_rem.empty else 0
-                        total_omitidos = df_rem["Estado"].str.contains("⏭", na=False).sum() if not df_rem.empty else 0
-                        total_pendientes = df_rem["Estado"].str.contains("PENDIENTE", na=False).sum() if not df_rem.empty else 0
-                        total_err = df_rem["Estado"].str.contains("❌", na=False).sum() if not df_rem.empty else 0
+                        driver_eu = None
+                        try:
+                            with st.spinner("Abriendo navegador automatizado..."):
+                                driver_eu = _crear_driver_eudamed()
+                        except Exception as e:
+                            _marcar_estado_eudamed(False)
+                            st.error("No se pudo iniciar el navegador automatizado para Eudamed.")
+                            st.code(str(e))
+                            st.info(
+                                "Revisa que 'packages.txt' tenga 'chromium' y 'chromium-driver', "
+                                "y que 'selenium' esté en requirements.txt."
+                            )
+                            st.stop()
 
-                        st.success(
-                            f"✨ Proceso terminado: {total_ok} equipo(s) copiado(s), "
-                            f"{total_omitidos} omitido(s) por selección, "
-                            f"{total_pendientes} pendiente(s), {total_err} error(es)."
-                        )
-                        st.dataframe(df_rem, use_container_width=True, height=350)
+                        try:
+                            for idx, ref in enumerate(referencias_eu):
+                                transcurrido = time.time() - inicio_tiempo_eu
+                                if idx > 0:
+                                    promedio = transcurrido / idx
+                                    restante = promedio * (total_refs_eu - idx)
+                                    texto_tiempo = f" | ⏱ ~{int(restante)}s restantes"
+                                else:
+                                    texto_tiempo = ""
 
-                        output_rem = io.BytesIO()
-                        with pd.ExcelWriter(output_rem, engine='openpyxl') as writer:
-                            df_rem.to_excel(writer, index=False)
-                        st.download_button(
-                            label="📥 Descargar resumen en Excel",
-                            data=output_rem.getvalue(),
-                            file_name="resumen_remisiones_postventa.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            use_container_width=True
+                                # Igual que en AccessGudid: el contador muestra el
+                                # avance REAL acumulado (lo de corridas anteriores +
+                                # esta sesión), no solo lo de la lista ya filtrada --
+                                # así nunca parece que "volvió a empezar desde 0"
+                                # cuando se está reanudando.
+                                texto_estado_eu.info(
+                                    f"⏳ {cantidad_previamente_completadas_eu + idx + 1}/{total_refs_original_eu} "
+                                    f"totales (esta sesión: {idx+1}/{total_refs_eu}) | 🔍 {ref}{texto_tiempo}"
+                                )
+                                actualizar_barra_eu(int(idx / total_refs_eu * 100))
+
+                                try:
+                                    filas_ref = _procesar_referencia_eudamed(
+                                        driver_eu, ref, primera_vez=(idx == 0),
+                                        limite_resultados=limite_eudamed
+                                    )
+                                except Exception as e:
+                                    filas_ref = [{
+                                        "Referencia_Original": ref,
+                                        "Codigo_UDI_DI":       "Error de navegador",
+                                        "Agencia_Emisora":     "Error",
+                                        "Nombre_Dispositivo":  "Error",
+                                        "Fabricante":          f"Error: {_mensaje_error_limpio(e)}",
+                                    }]
+
+                                lista_resultados_eu.extend(filas_ref)
+                                actualizar_barra_eu(int((idx + 1) / total_refs_eu * 100))
+                                tabla_viva_eu.dataframe(pd.DataFrame(lista_resultados_eu), use_container_width=True, height=260)
+
+                                # Checkpoint síncrono periódico (ver nota arriba).
+                                if (idx + 1) % INTERVALO_GUARDADO_EUDAMED == 0:
+                                    filas_nuevas_eu = lista_resultados_eu[indice_guardado_eudamed:]
+                                    if filas_nuevas_eu:
+                                        guardar_resultados_eudamed(
+                                            st.session_state["usuario_activo_real"], filas_nuevas_eu,
+                                            nombre_hoja=nombre_hoja_eudamed
+                                        )
+                                        indice_guardado_eudamed = len(lista_resultados_eu)
+
+                        finally:
+                            if driver_eu is not None:
+                                try:
+                                    driver_eu.quit()
+                                except Exception:
+                                    pass
+                            _marcar_estado_eudamed(False)
+
+                        texto_estado_eu.empty()
+                        barra_eu.empty()
+                        st.success(f"✨ ¡Completado! ({int(time.time()-inicio_tiempo_eu)}s)")
+                        _disparar_notificacion_navegador(
+                            "NexusCore — Eudamed completado",
+                            f"Terminó la extracción de {total_refs_eu} referencia(s)."
                         )
+
+                        st.session_state["eudamed_archivo_bytes"]  = None
+                        st.session_state["eudamed_archivo_nombre"] = ""
 
                         registrar_log(
                             st.session_state["usuario_activo_real"],
-                            f"Procesamiento de remisiones post-venta ({total_ok} copiados, {total_pendientes} pendientes)",
-                            len(filas_finales_rem)
+                            f"Estándar semántico — extracción Eudamed ({total_refs_eu} refs)",
+                            len(lista_resultados_eu)
                         )
-                        st.session_state["analisis_remisiones"] = None
-                elif not informativas_rem:
-                    st.info("No se encontraron remisiones para procesar en ese .zip.")
+                        # Guarda lo que quedó pendiente desde el último checkpoint
+                        filas_pendientes_eu = lista_resultados_eu[indice_guardado_eudamed:]
+                        if filas_pendientes_eu:
+                            guardar_resultados_eudamed(
+                                st.session_state["usuario_activo_real"], filas_pendientes_eu,
+                                nombre_hoja=nombre_hoja_eudamed
+                            )
+
+                        df_final_eu = pd.DataFrame(lista_resultados_eu)
+                        output_eu   = io.BytesIO()
+                        with pd.ExcelWriter(output_eu, engine='openpyxl') as writer:
+                            df_final_eu.to_excel(writer, index=False)
+                        st.download_button(
+                            label="📥 Descargar Excel (Eudamed)",
+                            data=output_eu.getvalue(),
+                            file_name="resultados_eudamed.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True, key="dl_eudamed"
+                        )
+                elif not hay_archivo_eu:
+                    st.info("👈 Sube un archivo para activar la monitorización.")
+
+        with tab_docs:
+            st.markdown("<br>", unsafe_allow_html=True)
+            st.markdown(
+                '<div class="col-extraccion-titulo">📄 Buscar códigos en tus propios documentos</div>',
+                unsafe_allow_html=True
+            )
+            st.caption(
+                "Para cuando ya tienes un dossier, certificado o ficha técnica (escaneado, con OCR, "
+                "o 100% digital) que probablemente ya trae el código UDI-DI y la agencia emisora. Sube "
+                "el/los documento(s) PDF junto con tu Excel de referencias (mismo formato de siempre — "
+                "una referencia por fila) y se arma un consolidado con lo que sí se encuentre. Lo que no "
+                "aparezca en los documentos, lo completas manualmente o con la pestaña Extracción masiva."
+            )
+
+            col_docs_refs, col_docs_pdfs = st.columns(2)
+            with col_docs_refs:
+                archivo_refs_docs = st.file_uploader(
+                    "Excel con las referencias a buscar (.xlsx)", type=["xlsx"], key="uploader_refs_busqueda_docs"
+                )
+                archivo_avance_docs = st.file_uploader(
+                    "Avance anterior (opcional) — el Excel que ya te dio esta misma herramienta antes",
+                    type=["xlsx"], key="uploader_avance_busqueda_docs",
+                    help="Si ya corriste esto antes y se cortó a mitad de camino (o quieres agregar más "
+                         "documentos), sube aquí el Excel que descargaste la vez anterior. Las referencias "
+                         "que ya tienen un código real NO se vuelven a buscar -- solo se procesan las que "
+                         "sigan pendientes, y al final se combinan ambos resultados."
+                )
+            with col_docs_pdfs:
+                archivos_pdf_docs = st.file_uploader(
+                    "Documento(s) PDF donde buscar", type=["pdf"], accept_multiple_files=True,
+                    key="uploader_pdfs_busqueda_docs"
+                )
+
+            if st.button(
+                "📋 Cargar y verificar documentos",
+                disabled=(not archivos_pdf_docs),
+                use_container_width=True, key="btn_verificar_docs"
+            ):
+                st.caption(
+                    "Esto solo lee el texto de cada PDF para confirmar qué tan bien se puede extraer -- "
+                    "todavía no busca las referencias ni llama a Gemini, así que es rápido y no gasta cuota."
+                )
+                for archivo_pdf_v in archivos_pdf_docs:
+                    bytes_v = archivo_pdf_v.read()
+                    texto_v = _extraer_texto_pdf(bytes_v)
+                    archivo_pdf_v.seek(0)  # para que el botón de abajo lo pueda volver a leer
+                    if len(texto_v) >= 200 and _texto_pdf_es_confiable(texto_v):
+                        st.success(
+                            f"✔ **{archivo_pdf_v.name}** — {len(texto_v):,} caracteres de texto extraídos. "
+                            f"Vista previa: _{texto_v[:180]}..._"
+                        )
+                    elif len(texto_v) >= 200:
+                        st.warning(
+                            f"⚠ **{archivo_pdf_v.name}** — se extrajeron {len(texto_v):,} caracteres, pero una "
+                            "buena parte parece corrupta/ilegible (probablemente una fuente incrustada sin mapa "
+                            "de caracteres válido). Se tratará como escaneado: Gemini lo leerá directamente como "
+                            f"imagen. Vista previa de lo extraído: _{texto_v[:180]}..._"
+                        )
+                    else:
+                        st.warning(
+                            f"⚠ **{archivo_pdf_v.name}** — muy poco texto extraíble ({len(texto_v)} caracteres). "
+                            "Se tratará como escaneado: Gemini lo leerá directamente como imagen (más lento y "
+                            "sujeto al límite de cuota gratuita, ~20 peticiones/min)."
+                        )
+
+            if st.button(
+                "🔍 Buscar códigos en documentos",
+                disabled=(archivo_refs_docs is None or not archivos_pdf_docs),
+                use_container_width=True, key="btn_buscar_codigos_docs"
+            ):
+                try:
+                    df_refs_docs = pd.read_excel(io.BytesIO(archivo_refs_docs.read()), header=None, dtype=str)
+                    df_refs_docs[0] = df_refs_docs[0].astype(str).str.strip()
+                    referencias_docs = [r for r in df_refs_docs[0].tolist() if r and r != "nan"]
+                except Exception as e:
+                    st.error(f"Error al abrir el archivo de Excel: {e}")
+                    st.stop()
+
+                if not referencias_docs:
+                    st.warning("El Excel de referencias parece estar vacío.")
+                    st.stop()
+
+                # encontrados_por_ref: referencia -> mejor coincidencia encontrada hasta
+                # ahora (se recorre un documento a la vez; si una referencia ya se
+                # encontró en un documento anterior, no se sobreescribe con un
+                # 'no encontrado' de un documento posterior — solo se actualiza si el
+                # documento nuevo SÍ trae dato y el anterior no lo tenía).
+                encontrados_por_ref = {}
+
+                # Si se subió un Excel de "avance anterior", se precargan sus
+                # resultados y se recorta la lista de referencias a buscar: solo
+                # se procesan las que TODAVÍA no tienen un código real (ni
+                # siquiera se gasta tiempo/cuota re-intentando las que ya
+                # quedaron resueltas en una corrida previa).
+                referencias_a_procesar = referencias_docs
+                if archivo_avance_docs is not None:
+                    try:
+                        df_avance = pd.read_excel(io.BytesIO(archivo_avance_docs.read()), dtype=str).fillna("")
+                        columnas_esperadas = {"Referencia_Original", "Codigo_UDI_DI", "Agencia_Emisora", "Contexto", "Documento_Fuente"}
+                        if not columnas_esperadas.issubset(set(df_avance.columns)):
+                            st.warning(
+                                "⚠ El archivo de avance no tiene las columnas esperadas de esta herramienta "
+                                "-- se ignora y se busca desde cero."
+                            )
+                        else:
+                            refs_ya_resueltas = 0
+                            for _, fila_avance in df_avance.iterrows():
+                                ref = str(fila_avance.get("Referencia_Original", "")).strip()
+                                codigo_prev = str(fila_avance.get("Codigo_UDI_DI", "")).strip()
+                                if not ref:
+                                    continue
+                                tiene_codigo_real = codigo_prev and codigo_prev not in (
+                                    "No encontrado en documentos",
+                                ) and not codigo_prev.startswith("⚠")
+                                if tiene_codigo_real:
+                                    encontrados_por_ref[ref] = {
+                                        "Referencia_Original": ref,
+                                        "Codigo_UDI_DI":        codigo_prev,
+                                        "Agencia_Emisora":      str(fila_avance.get("Agencia_Emisora", "")).strip(),
+                                        "Contexto":             str(fila_avance.get("Contexto", "")).strip(),
+                                        "Documento_Fuente":     str(fila_avance.get("Documento_Fuente", "")).strip(),
+                                    }
+                                    refs_ya_resueltas += 1
+                            referencias_a_procesar = [r for r in referencias_docs if r not in encontrados_por_ref]
+                            st.success(
+                                f"📋 Avance cargado: {refs_ya_resueltas} referencia(s) ya tenían código y se "
+                                f"omiten. Quedan {len(referencias_a_procesar)} pendiente(s) por buscar en "
+                                "los documentos de esta corrida."
+                            )
+                            if not referencias_a_procesar:
+                                st.info("🎉 No queda ninguna referencia pendiente — el avance anterior ya estaba completo.")
+                                st.stop()
+                    except Exception as e:
+                        st.warning(f"⚠ No se pudo leer el archivo de avance ({e}) -- se busca desde cero.")
+
+                texto_estado_docs = st.empty()
+                barra_docs = st.empty()
+
+                for idx_doc, archivo_pdf in enumerate(archivos_pdf_docs):
+                    texto_estado_docs.info(f"⏳ Leyendo documento {idx_doc+1}/{len(archivos_pdf_docs)}: {archivo_pdf.name}")
+                    barra_docs.markdown(
+                        f'<div class="prog-wrap"><div class="prog-bar" style="width:{int(idx_doc/len(archivos_pdf_docs)*100)}%;"></div></div>',
+                        unsafe_allow_html=True
+                    )
+                    try:
+                        bytes_pdf_doc = archivo_pdf.read()
+                        texto_pdf_doc = _extraer_texto_pdf(bytes_pdf_doc)
+                        # Si salió muy poco texto, es probable que sea un escaneo sin
+                        # capa de texto (o con un OCR pobre) — se manda el PDF directo
+                        # a Gemini para que lo lea como imagen.
+                        pdf_bytes_para_gemini = bytes_pdf_doc if (
+                            len(texto_pdf_doc) < 200 or not _texto_pdf_es_confiable(texto_pdf_doc)
+                        ) else None
+
+                        resultados_doc, advertencias_doc = _buscar_codigos_udi_en_documento(
+                            texto_pdf_doc, referencias_a_procesar, pdf_bytes=pdf_bytes_para_gemini,
+                            avisar_progreso=lambda msg, _n=archivo_pdf.name, _i=idx_doc, _t=len(archivos_pdf_docs): (
+                                texto_estado_docs.info(f"⏳ Documento {_i+1}/{_t}: {_n} — {msg}")
+                            )
+                        )
+                        for adv in advertencias_doc:
+                            st.warning(f"⚠ '{archivo_pdf.name}': {adv}")
+
+                        for r in resultados_doc:
+                            ref = str(r.get("referencia", "")).strip()
+                            if not ref:
+                                continue
+                            codigo = str(r.get("codigo_udi_di", "")).strip()
+                            encontrado = bool(r.get("encontrado"))
+                            ya_tenia = encontrados_por_ref.get(ref)
+                            # Prioridad al guardar: un resultado con código real >
+                            # uno 'encontrado pero sin código' > nada todavía. Así
+                            # un documento posterior con mejor dato no se pisa por
+                            # uno anterior más pobre, pero tampoco al revés.
+                            tiene_codigo_nuevo = encontrado and codigo
+                            ya_tenia_codigo = ya_tenia and ya_tenia.get("Codigo_UDI_DI")
+                            if tiene_codigo_nuevo and not ya_tenia_codigo:
+                                encontrados_por_ref[ref] = {
+                                    "Referencia_Original": ref,
+                                    "Codigo_UDI_DI":        codigo,
+                                    "Agencia_Emisora":      str(r.get("agencia_emisora", "")).strip(),
+                                    "Contexto":             str(r.get("contexto", "")).strip(),
+                                    "Documento_Fuente":     archivo_pdf.name,
+                                }
+                            elif encontrado and not codigo and not ya_tenia:
+                                # Se encontró la referencia en el documento, pero no
+                                # se pudo identificar un código UDI-DI cerca -- se
+                                # deja constancia con el contexto crudo para que el
+                                # usuario lo revise a mano, en vez de decir "no
+                                # encontrado" (que sería engañoso: sí está, solo
+                                # que sin código legible).
+                                encontrados_por_ref[ref] = {
+                                    "Referencia_Original": ref,
+                                    "Codigo_UDI_DI":        "",
+                                    "Agencia_Emisora":      "",
+                                    "Contexto":             str(r.get("contexto", "")).strip(),
+                                    "Documento_Fuente":     archivo_pdf.name,
+                                }
+                    except Exception as e:
+                        st.warning(f"⚠ No se pudo procesar '{archivo_pdf.name}': {e}")
+
+                    # Pausa corta entre documentos para no chocar con el límite de
+                    # peticiones por minuto de Gemini (mismo criterio que en las
+                    # otras funciones de IA de esta app).
+                    if idx_doc < len(archivos_pdf_docs) - 1:
+                        time.sleep(2)
+
+                texto_estado_docs.empty()
+                barra_docs.empty()
+
+                filas_consolidado_docs = []
+                for ref in referencias_docs:
+                    if ref in encontrados_por_ref:
+                        fila = dict(encontrados_por_ref[ref])
+                        if not fila["Codigo_UDI_DI"]:
+                            fila["Codigo_UDI_DI"] = "⚠ Encontrado en documento, sin código legible — revisar contexto"
+                        filas_consolidado_docs.append(fila)
+                    else:
+                        filas_consolidado_docs.append({
+                            "Referencia_Original": ref,
+                            "Codigo_UDI_DI":        "No encontrado en documentos",
+                            "Agencia_Emisora":      "",
+                            "Contexto":             "",
+                            "Documento_Fuente":     "",
+                        })
+
+                total_con_codigo_docs = sum(
+                    1 for f in filas_consolidado_docs
+                    if f["Codigo_UDI_DI"] not in ("No encontrado en documentos",)
+                    and not f["Codigo_UDI_DI"].startswith("⚠")
+                )
+                total_solo_contexto_docs = sum(
+                    1 for f in filas_consolidado_docs if f["Codigo_UDI_DI"].startswith("⚠")
+                )
+                st.success(
+                    f"✨ Listo — {total_con_codigo_docs} de {len(referencias_docs)} referencia(s) con código "
+                    f"encontrado" + (f" (+ {total_solo_contexto_docs} encontrada(s) sin código legible, revisar "
+                    f"contexto)" if total_solo_contexto_docs else "") +
+                    f" en los {len(archivos_pdf_docs)} documento(s) subido(s)."
+                )
+                _disparar_notificacion_navegador(
+                    "NexusCore — Búsqueda en documentos completada",
+                    f"{total_con_codigo_docs} de {len(referencias_docs)} referencia(s) con código encontrado."
+                )
+                df_consolidado_docs = pd.DataFrame(filas_consolidado_docs)
+                st.dataframe(df_consolidado_docs, use_container_width=True, height=300)
+
+                output_docs = io.BytesIO()
+                with pd.ExcelWriter(output_docs, engine='openpyxl') as writer:
+                    df_consolidado_docs.to_excel(writer, index=False)
+                st.download_button(
+                    label="📥 Descargar Excel (Códigos encontrados en documentos)",
+                    data=output_docs.getvalue(),
+                    file_name="codigos_udi_desde_documentos.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True, key="dl_codigos_docs"
+                )
+                registrar_log(
+                    st.session_state["usuario_activo_real"],
+                    f"Búsqueda de códigos UDI en {len(archivos_pdf_docs)} documento(s) ({len(referencias_docs)} refs)",
+                    total_con_codigo_docs
+                )
 
     # ==========================================================
     # VISTA 2-D: CODIFICACIÓN — COMPARAR REFERENCIAS ENTRE ARCHIVOS
@@ -7329,7 +6484,7 @@ else:
         st.markdown("<h3 style='color:#0b1d3a;'>🔢 Codificación — Comparar Referencias entre Archivos</h3>", unsafe_allow_html=True)
         st.markdown(
             "<p style='color:#475569;'>Sube dos archivos de Excel (sin encabezado, igual que en "
-            "Extracción Masiva). Por cada referencia ÚNICA del <b>Archivo 2</b>, se busca en el "
+            "Estándar Semántico). Por cada referencia ÚNICA del <b>Archivo 2</b>, se busca en el "
             "<b>Archivo 1</b>: si la encuentra (una o varias veces), te dice en qué registro "
             "sanitario está cada una; si no la encuentra, te lo indica igual. El <b>Archivo 1</b> "
             "admite opcionalmente una segunda columna con el número de registro sanitario de cada "
@@ -8229,10 +7384,11 @@ else:
         st.session_state.setdefault("rs_docs", [])
         st.session_state.setdefault("rs_docs_firmas", [])
 
-        tab_lista, tab_docs, tab_cons, tab_port, tab_cod = st.tabs([
-            "1️⃣ Registros de clientes", "2️⃣ Documentos", "3️⃣ Consolidado de referencias", "🏢 Buscar por titular",
-            "4️⃣ Códigos UDI-DI y GMDN"
+        tab_lista, tab_docs, tab_cons, tab_port = st.tabs([
+            "1️⃣ Registros de clientes", "2️⃣ Documentos", "3️⃣ Consolidado de referencias", "🏢 Buscar por titular"
         ])
+        st.caption("Cuando tengas el consolidado, sigue en **📗 Estándar Semántico** (menú lateral): ahí se buscan y verifican los "
+                   "códigos y se arman los archivos para INVIMA con esta misma información.")
 
         def _reemplazar_tabla_rs(nueva):
             nueva = _normalizar_tabla_rs(nueva)
@@ -8826,21 +7982,6 @@ else:
                         key="rs_dl_portafolio", use_container_width=True
                     )
 
-        with tab_cod:
-            try:
-                import nexus_ui as _nxui
-                _nxui.render_tab_codigos({
-                    "bytes_plantilla": _bytes_plantilla_estandar_semantico,
-                    "extraer_texto_pdf": _extraer_texto_pdf,
-                    "texto_confiable": _texto_pdf_es_confiable,
-                    "buscar_en_documento": _buscar_codigos_udi_en_documento,
-                    "eudamed_fn": _eudamed_para_codigos,
-                    "registrar_log": registrar_log,
-                    "usuario": st.session_state.get("usuario_activo_real", ""),
-                })
-            except ImportError as _e_nx:
-                st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_codigos.py, nexus_semantico.py, "
-                         f"nexus_dossier.py y nexus_ui.py. Detalle: {_e_nx}")
 
     # ==========================================================
     # VISTA 4: PANEL ADMIN
@@ -9063,7 +8204,7 @@ else:
                 st.error(f"❌ No se pudo vaciar: {e}")
 
         st.markdown("<br>", unsafe_allow_html=True)
-        st.markdown('<div class="admin-card"><span class="admin-card-title">🔓 Candado de Eudamed (Extracción Masiva)</span>', unsafe_allow_html=True)
+        st.markdown('<div class="admin-card"><span class="admin-card-title">🔓 Candado de Eudamed (Estándar Semántico)</span>', unsafe_allow_html=True)
         st.markdown(
             "<p style='color:#475569;'>Solo un usuario puede correr una extracción de Eudamed a la vez. "
             "Si una corrida se corta a la mitad (ej: error de red, sesión cerrada a la fuerza), el candado "
