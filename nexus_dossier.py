@@ -1,0 +1,465 @@
+# -*- coding: utf-8 -*-
+"""
+nexus_dossier.py — Armado del dossier foliado para trámites INVIMA (NexusCore).
+
+Hace, solo con `pypdf` (que la app ya usa) y PDF "en crudo" (sin librerías nuevas):
+  * ordena los documentos por anexo (numeral del formulario) y por orden dentro del anexo,
+  * crea la HOJA SEPARADORA de cada anexo con el diseño que usa Harry:
+        encabezado (producto | solicitud · tipo/riesgo · importador), «ANEXO N», título, artículo/literal,
+        «A continuación:» con cada documento y su rango de folios (original / «Traducción al español»),
+        y al pie «Folios de este anexo: a – b» y «Total del dossier: N folios»,
+  * estampa el FOLIO en cada página (respeta rotación y recortes de página),
+  * crea los MARCADORES (nivel 1 = anexo, nivel 2 = cada documento con su traducción),
+  * corta del dossier ya foliado un PDF por anexo (carpeta SOMETER) para que los folios coincidan con el formulario,
+  * entrega el PLAN DE FOLIOS (Excel) para copiar a la columna FOLIO del formulario.
+
+Reglas: no se inventa ningún documento; si un PDF no se puede leer se avisa y NO se omite en silencio;
+los documentos de terceros conservan sus pies de página (el folio es un sello pequeño en la esquina).
+"""
+from __future__ import annotations
+
+import io
+import re
+import unicodedata
+from typing import Dict, List, Optional
+
+from pypdf import PdfReader, PdfWriter
+
+# ----------------------------------------------------------------------------------------
+# Medidas de texto (Helvetica estándar; no se incrustan fuentes)
+# ----------------------------------------------------------------------------------------
+_REG = {
+    " ": 278, "!": 278, '"': 355, "#": 556, "$": 556, "%": 889, "&": 667, "'": 191, "(": 333, ")": 333, "*": 389,
+    "+": 584, ",": 278, "-": 333, ".": 278, "/": 278, ":": 278, ";": 278, "<": 584, "=": 584, ">": 584, "?": 556,
+    "@": 1015, "A": 667, "B": 667, "C": 722, "D": 722, "E": 667, "F": 611, "G": 778, "H": 722, "I": 278, "J": 500,
+    "K": 667, "L": 556, "M": 833, "N": 722, "O": 778, "P": 667, "Q": 778, "R": 722, "S": 667, "T": 611, "U": 722,
+    "V": 667, "W": 944, "X": 667, "Y": 667, "Z": 611, "[": 278, "\\": 278, "]": 278, "^": 469, "_": 556, "`": 333,
+    "a": 556, "b": 556, "c": 500, "d": 556, "e": 556, "f": 278, "g": 556, "h": 556, "i": 222, "j": 222, "k": 500,
+    "l": 222, "m": 833, "n": 556, "o": 556, "p": 556, "q": 556, "r": 333, "s": 500, "t": 278, "u": 556, "v": 500,
+    "w": 722, "x": 500, "y": 500, "z": 500, "{": 334, "|": 260, "}": 334, "~": 584,
+}
+_BOLD = dict(_REG)
+_BOLD.update({
+    "!": 333, '"': 474, "&": 722, "'": 238, ":": 333, ";": 333, "?": 611, "@": 975, "J": 556, "K": 722, "L": 611,
+    "a": 556, "b": 611, "c": 556, "d": 611, "e": 556, "f": 333, "g": 611, "h": 611, "i": 278, "j": 278, "k": 556,
+    "l": 278, "m": 889, "n": 611, "o": 611, "p": 611, "q": 611, "r": 389, "s": 556, "t": 333, "u": 611, "v": 556,
+    "w": 778, "x": 556, "y": 556, "z": 500, "A": 722, "B": 722, "H": 722, "N": 722, "R": 722, "U": 722,
+})
+for _d in "0123456789":
+    _REG[_d] = 556
+    _BOLD[_d] = 556
+
+
+def _ancho_char(ch: str, bold: bool) -> int:
+    tabla = _BOLD if bold else _REG
+    if ch in tabla:
+        return tabla[ch]
+    base = unicodedata.normalize("NFD", ch)[:1]
+    if base in tabla:
+        return tabla[base]
+    return {"•": 350, "–": 556, "—": 1000, "·": 278, "°": 400, "…": 1000}.get(ch, 556)
+
+
+def ancho_texto(texto: str, size: float, bold: bool = False) -> float:
+    return sum(_ancho_char(c, bold) for c in str(texto)) * size / 1000.0 * 1.02  # 2 % de margen de seguridad
+
+
+def ajustar_texto(texto: str, size: float, ancho_max: float, bold: bool = False) -> List[str]:
+    """Parte un texto en líneas que caben en `ancho_max` (palabras muy largas se cortan)."""
+    lineas, actual = [], ""
+    for palabra in str(texto).split():
+        while ancho_texto(palabra, size, bold) > ancho_max and len(palabra) > 1:
+            corte = len(palabra) - 1
+            while corte > 1 and ancho_texto(palabra[:corte], size, bold) > ancho_max:
+                corte -= 1
+            if actual:
+                lineas.append(actual)
+                actual = ""
+            lineas.append(palabra[:corte])
+            palabra = palabra[corte:]
+        prueba = f"{actual} {palabra}".strip()
+        if ancho_texto(prueba, size, bold) <= ancho_max or not actual:
+            actual = prueba
+        else:
+            lineas.append(actual)
+            actual = palabra
+    if actual:
+        lineas.append(actual)
+    return lineas or [""]
+
+
+# ----------------------------------------------------------------------------------------
+# PDF en crudo
+# ----------------------------------------------------------------------------------------
+def _esc(texto: str) -> bytes:
+    b = str(texto).encode("cp1252", errors="replace")
+    return b.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+
+
+def _pdf_raw(paginas: List[tuple]) -> bytes:
+    """paginas: lista de (ancho, alto, contenido_bytes). Fuentes: F1 Helvetica, F2 Helvetica-Bold, F3 Helvetica-Oblique."""
+    cuerpo: Dict[int, bytes] = {}
+    n = len(paginas)
+    cuerpo[1] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    kids = " ".join(f"{6 + 2 * i} 0 R" for i in range(n))
+    cuerpo[2] = f"<< /Type /Pages /Kids [{kids}] /Count {n} >>".encode()
+    for num, nombre in ((3, "Helvetica"), (4, "Helvetica-Bold"), (5, "Helvetica-Oblique")):
+        cuerpo[num] = f"<< /Type /Font /Subtype /Type1 /BaseFont /{nombre} /Encoding /WinAnsiEncoding >>".encode()
+    for i, (w, h, c) in enumerate(paginas):
+        pid, cid = 6 + 2 * i, 7 + 2 * i
+        cuerpo[pid] = (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.2f} {h:.2f}] "
+                       f"/Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents {cid} 0 R >>").encode()
+        cuerpo[cid] = b"<< /Length %d >>\nstream\n" % len(c) + c + b"\nendstream"
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offs = {}
+    for num in sorted(cuerpo):
+        offs[num] = len(out)
+        out += f"{num} 0 obj\n".encode() + cuerpo[num] + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(cuerpo) + 1}\n0000000000 65535 f \n".encode()
+    for num in sorted(cuerpo):
+        out += f"{offs[num]:010d} 00000 n \n".encode()
+    out += f"trailer\n<< /Size {len(cuerpo) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(out)
+
+
+class _Lienzo:
+    """Acumula operadores de contenido de una página (origen abajo-izquierda, unidades en puntos)."""
+
+    def __init__(self):
+        self.partes: List[bytes] = []
+
+    def texto(self, x, y, txt, size=11, fuente="F1", color=(0, 0, 0)):
+        r, g, b = color
+        self.partes.append(b"BT /%s %.2f Tf %.3f %.3f %.3f rg %.2f %.2f Td (" % (fuente.encode(), size, r, g, b, x, y)
+                           + _esc(txt) + b") Tj ET")
+
+    def texto_der(self, x_der, y, txt, size=11, fuente="F1", color=(0, 0, 0)):
+        self.texto(x_der - ancho_texto(txt, size, fuente == "F2"), y, txt, size, fuente, color)
+
+    def texto_centro(self, x_c, y, txt, size=11, fuente="F1", color=(0, 0, 0)):
+        self.texto(x_c - ancho_texto(txt, size, fuente == "F2") / 2, y, txt, size, fuente, color)
+
+    def linea(self, x1, y1, x2, y2, grosor=0.8, color=(0.6, 0.6, 0.6)):
+        r, g, b = color
+        self.partes.append(b"%.3f %.3f %.3f RG %.2f w %.2f %.2f m %.2f %.2f l S" % (r, g, b, grosor, x1, y1, x2, y2))
+
+    def rect(self, x, y, w, h, relleno=None, borde=None, grosor=0.6):
+        s = b""
+        if relleno:
+            s += b"%.3f %.3f %.3f rg " % relleno
+        if borde:
+            s += b"%.3f %.3f %.3f RG %.2f w " % (borde + (grosor,))
+        op = b"B" if (relleno and borde) else (b"f" if relleno else b"S")
+        self.partes.append(s + b"%.2f %.2f %.2f %.2f re %s" % (x, y, w, h, op))
+
+    def bytes(self) -> bytes:
+        return b"\n".join(self.partes)
+
+
+# ----------------------------------------------------------------------------------------
+# Formato de artículo/literal
+# ----------------------------------------------------------------------------------------
+def formatear_articulo(texto: str) -> str:
+    """'Art.29 lit. b' -> 'Art.29/ Literal b' (el formato de las hojas separadoras de Harry). Vacío -> vacío."""
+    t = str(texto or "").strip()
+    if not t:
+        return ""
+    m = re.match(r"(?i)^\s*art\.?\s*(\d+)\s*(?:[,/]?\s*(?:lit\.?|literal)\s*([a-zA-Z]))?\s*$", t)
+    if m:
+        return f"Art.{m.group(1)}" + (f"/ Literal {m.group(2).lower()}" if m.group(2) else "")
+    return t
+
+
+def _rango(a: int, b: int) -> str:
+    return f"{a}" if a == b else f"{a} – {b}"
+
+
+# ----------------------------------------------------------------------------------------
+# Hoja separadora
+# ----------------------------------------------------------------------------------------
+AZUL = (0.12, 0.22, 0.39)
+GRIS = (0.35, 0.38, 0.42)
+GRIS_CLARO = (0.62, 0.64, 0.68)
+
+
+def hoja_separadora(ancho: float, alto: float, encabezado: dict, numero: str, titulo: str, articulo: str,
+                    items: List[dict], folios_anexo: str, total_folios: int) -> bytes:
+    """Contenido (bytes) de UNA página separadora. `items`: [{"texto": str, "folios": "a – b"}]."""
+    L = _Lienzo()
+    mx = 56.0
+    ancho_util = ancho - 2 * mx
+    y = alto - 54
+    # --- encabezado
+    partes = [p for p in (encabezado.get("producto"), encabezado.get("solicitud"), encabezado.get("importador")) if p]
+    cab = "  |  ".join(partes) if partes else ""
+    for linea in ajustar_texto(cab, 9, ancho_util):
+        L.texto(mx, y, linea, 9, "F1", GRIS)
+        y -= 12
+    L.linea(mx, y - 2, ancho - mx, y - 2, 0.8, GRIS_CLARO)
+    # --- bloque principal
+    y = alto * 0.70
+    L.rect(mx, y - 6, 5, 52, relleno=AZUL)
+    L.texto(mx + 16, y + 8, f"ANEXO {numero}", 34, "F2", AZUL)
+    y -= 34
+    size_t = 19 if len(titulo) < 70 else 15
+    for linea in ajustar_texto(titulo, size_t, ancho_util - 16, True):
+        L.texto(mx + 16, y, linea, size_t, "F2", (0.1, 0.1, 0.1))
+        y -= size_t + 6
+    if articulo:
+        y -= 2
+        L.texto(mx + 16, y, articulo, 12, "F3", GRIS)
+        y -= 20
+    # --- lista de documentos
+    y = min(y - 30, alto * 0.50)
+    L.texto(mx, y, "A continuación:", 12, "F2", AZUL)
+    y -= 22
+    piso = 118
+    n_total = len(items)
+    size_i = 11 if n_total <= 12 else (10 if n_total <= 18 else 9)
+    interlinea = size_i + 5
+    mostradas = 0
+    for it in items:
+        ancho_folios = ancho_texto(f"Folios {it['folios']}", size_i, False) + 14
+        lineas = ajustar_texto(it["texto"], size_i, ancho_util - 22 - ancho_folios)
+        if y - interlinea * len(lineas) < piso:
+            break
+        L.texto(mx + 4, y, "•", size_i, "F1", AZUL)
+        for k, ln in enumerate(lineas):
+            L.texto(mx + 18, y, ln, size_i, "F1", (0.1, 0.1, 0.1))
+            if k == 0:
+                L.texto_der(ancho - mx, y, f"Folios {it['folios']}" if "–" in it["folios"] else f"Folio {it['folios']}",
+                            size_i, "F2", AZUL)
+            y -= interlinea
+        mostradas += 1
+    if mostradas < n_total:
+        L.texto(mx + 18, y, f"(+ {n_total - mostradas} documento(s) más; ver el plan de folios)", 9, "F3", GRIS)
+    # --- pie
+    L.linea(mx, 92, ancho - mx, 92, 0.8, GRIS_CLARO)
+    if folios_anexo:
+        L.texto(mx, 72, f"Folios de este anexo: {folios_anexo}", 11, "F2", AZUL)
+    L.texto(mx, 56, f"Total del dossier: {total_folios} folios", 10, "F1", GRIS)
+    return L.bytes()
+
+
+# ----------------------------------------------------------------------------------------
+# Sello de folio (respeta rotación y recorte)
+# ----------------------------------------------------------------------------------------
+def _caja_visible(page):
+    caja = page.cropbox if page.get("/CropBox") is not None else page.mediabox
+    x0, y0, x1, y1 = (float(caja.left), float(caja.bottom), float(caja.right), float(caja.top))
+    return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+
+
+def _contenido_sello(page, texto: str, posicion: str, size: float = 9.5, margen: float = 14.0) -> bytes:
+    x0, y0, x1, y1 = _caja_visible(page)
+    try:
+        rot = int(page.get("/Rotate", 0) or 0) % 360
+    except Exception:
+        rot = 0
+    if rot == 0:
+        cm, Wd, Hd = (1, 0, 0, 1, x0, y0), x1 - x0, y1 - y0
+    elif rot == 90:
+        cm, Wd, Hd = (0, 1, -1, 0, x1, y0), y1 - y0, x1 - x0
+    elif rot == 180:
+        cm, Wd, Hd = (-1, 0, 0, -1, x1, y1), x1 - x0, y1 - y0
+    else:  # 270
+        cm, Wd, Hd = (0, -1, 1, 0, x0, y1), y1 - y0, x1 - x0
+    tw = ancho_texto(texto, size, True)
+    bw, bh = tw + 12, size + 7
+    bx = Wd - margen - bw
+    by = (Hd - margen - bh) if posicion.startswith("sup") else margen
+    if posicion.endswith("izq"):
+        bx = margen
+    L = _Lienzo()
+    L.rect(bx, by, bw, bh, relleno=(1, 1, 1), borde=(0.15, 0.15, 0.15), grosor=0.7)
+    L.texto(bx + 6, by + 3.8, texto, size, "F2", (0, 0, 0))
+    return b"q %.4f %.4f %.4f %.4f %.4f %.4f cm\n" % cm + L.bytes() + b"\nQ"
+
+
+def sellar_pdf(reader: PdfReader, folio_inicial: int, posicion: str = "sup_der", prefijo: str = "Folio") -> List:
+    """Devuelve la lista de páginas ya selladas (objetos de pypdf) con folios consecutivos desde `folio_inicial`."""
+    paginas = list(reader.pages)
+    contenidos = [(612, 792, _contenido_sello(p, f"{prefijo} {folio_inicial + i}", posicion)) for i, p in enumerate(paginas)]
+    overlay = PdfReader(io.BytesIO(_pdf_raw(contenidos)))
+    for p, ov in zip(paginas, overlay.pages):
+        p.merge_page(ov)
+    return paginas
+
+
+# ----------------------------------------------------------------------------------------
+# Armado
+# ----------------------------------------------------------------------------------------
+def _limpiar_nombre(t: str, maximo=90) -> str:
+    t = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", str(t)).strip(" .")
+    return re.sub(r"\s{2,}", " ", t)[:maximo].strip() or "documento"
+
+
+def _abrir(bytes_pdf: bytes, nombre: str, avisos: List[str]) -> Optional[PdfReader]:
+    try:
+        r = PdfReader(io.BytesIO(bytes_pdf), strict=False)
+        if r.is_encrypted:
+            try:
+                r.decrypt("")
+            except Exception:
+                pass
+        n = len(r.pages)  # fuerza a leer el árbol de páginas
+        if n == 0:
+            raise ValueError("el PDF no tiene páginas")
+        return r
+    except Exception as e:
+        avisos.append(f"⚠ No se pudo leer «{nombre}» ({type(e).__name__}: {str(e)[:90]}). NO se incluyó en el dossier: revísalo.")
+        return None
+
+
+def _num_orden(numero: str):
+    m = re.match(r"^\s*(\d+)\s*[\.\-]?\s*([A-Za-z]*)", str(numero))
+    return (int(m.group(1)), m.group(2).upper()) if m else (9999, str(numero))
+
+
+def armar_dossier(anexos: List[dict], encabezado: dict, posicion_folio: str = "sup_der", contar_separadoras: bool = False,
+                  incluir_separadoras: bool = True, tamano_hoja: str = "carta", incluir_separadora_en_cortes: bool = False,
+                  prefijo_folio: str = "Folio", progreso=None) -> dict:
+    """
+    anexos: [{"numero": "4", "titulo": "...", "articulo": "Art.29 lit. b",
+              "docs": [{"nombre": "x.pdf", "bytes": b"...", "tipo": "original"|"traduccion", "titulo": ""}]}]
+    Devuelve {"pdf": bytes, "plan": [...], "cortes": {nombre_archivo: bytes}, "total_folios": int, "total_paginas": int,
+              "avisos": [...], "rangos_anexo": {numero: "a – b"}}
+    """
+    avisos: List[str] = []
+    ancho, alto = (595.0, 842.0) if str(tamano_hoja).lower() == "a4" else (612.0, 792.0)
+
+    # 1) Leer todo y contar páginas
+    modelo = []
+    for an in sorted(anexos, key=lambda a: _num_orden(a.get("numero", ""))):
+        docs = []
+        for d in an.get("docs", []):
+            r = _abrir(d["bytes"], d.get("nombre", "documento"), avisos)
+            if r is None:
+                continue
+            docs.append({**d, "reader": r, "n": len(r.pages)})
+        if docs:
+            modelo.append({**an, "docs": docs})
+        else:
+            avisos.append(f"El anexo {an.get('numero')} no tiene documentos legibles: no se creó su separadora.")
+    if not modelo:
+        return {"pdf": b"", "plan": [], "cortes": {}, "total_folios": 0, "total_paginas": 0, "avisos": avisos + ["No hay documentos para armar."], "rangos_anexo": {}}
+
+    # 2) Asignar folios
+    folio = 1
+    plan = []
+    for an in modelo:
+        an["folio_sep"] = None
+        if incluir_separadoras and contar_separadoras:
+            an["folio_sep"] = folio
+            folio += 1
+        for d in an["docs"]:
+            d["ini"], d["fin"] = folio, folio + d["n"] - 1
+            folio += d["n"]
+        an["ini"], an["fin"] = an["docs"][0]["ini"], an["docs"][-1]["fin"]
+    total_folios = folio - 1
+
+    # 3) Escribir
+    w = PdfWriter()
+    marcadores = []  # (nivel, titulo, pagina, padre_idx)
+    cortes_idx = {}  # numero -> (pagina_ini, pagina_fin_inclusive, [(titulo_doc, pagina)])
+    pag_actual = 0
+    total_pasos = sum(len(a["docs"]) for a in modelo)
+    paso = 0
+    for an in modelo:
+        titulo_anexo = f"ANEXO {an['numero']}. {an['titulo']}"
+        pag_anexo = pag_actual
+        if incluir_separadoras:
+            items = []
+            for d in an["docs"]:
+                etiqueta = d.get("titulo") or re.sub(r"\.pdf$", "", d.get("nombre", ""), flags=re.I)
+                if d.get("tipo") == "traduccion":
+                    texto = "Traducción al español" + (f" — {d['titulo']}" if d.get("titulo") else "")
+                else:
+                    texto = etiqueta + (" (original)" if any(x.get("tipo") == "traduccion" for x in an["docs"]) else "")
+                items.append({"texto": texto, "folios": _rango(d["ini"], d["fin"])})
+            cont = hoja_separadora(ancho, alto, encabezado, str(an["numero"]), an["titulo"], formatear_articulo(an.get("articulo", "")),
+                                   items, _rango(an["ini"], an["fin"]), total_folios)
+            sep_reader = PdfReader(io.BytesIO(_pdf_raw([(ancho, alto, cont)])))
+            sep_page = sep_reader.pages[0]
+            if contar_separadoras:
+                # esta página sí lleva sello con su folio
+                sep_page.merge_page(PdfReader(io.BytesIO(_pdf_raw([(612, 792, _contenido_sello(sep_page, f"{prefijo_folio} {an['folio_sep']}", posicion_folio))]))).pages[0])
+            w.add_page(sep_page)
+            pag_actual += 1
+        pag_primera_doc = pag_actual
+        hijos = []
+        for d in an["docs"]:
+            paginas = sellar_pdf(d["reader"], d["ini"], posicion_folio, prefijo_folio)
+            for p in paginas:
+                w.add_page(p)
+            etiqueta = d.get("titulo") or re.sub(r"\.pdf$", "", d.get("nombre", ""), flags=re.I)
+            hijos.append(((("Traducción al español — " + d["titulo"]) if d.get("titulo") else "Traducción al español")
+                          if d.get("tipo") == "traduccion" else etiqueta, pag_actual))
+            pag_actual += d["n"]
+            paso += 1
+            if progreso:
+                progreso(paso, total_pasos, d.get("nombre", ""))
+        marcadores.append((titulo_anexo, pag_anexo, hijos))
+        cortes_idx[str(an["numero"])] = (pag_primera_doc, pag_actual - 1, hijos, pag_anexo, an)
+        for d in an["docs"]:
+            plan.append({"Anexo": an["numero"], "Título del anexo": an["titulo"], "Documento": d.get("nombre", ""),
+                         "Tipo": "Traducción al español" if d.get("tipo") == "traduccion" else "Original",
+                         "Páginas": d["n"], "Folio inicial": d["ini"], "Folio final": d["fin"], "Folios": _rango(d["ini"], d["fin"])})
+    # marcadores
+    for titulo_anexo, pag, hijos in marcadores:
+        padre = w.add_outline_item(titulo_anexo, pag)
+        for t, pg in hijos:
+            w.add_outline_item(t, pg, parent=padre)
+    w.add_metadata({"/Title": f"Dossier — {encabezado.get('producto', '')}".strip(" —"), "/Producer": "NexusCore"})
+    buf = io.BytesIO()
+    w.write(buf)
+    pdf_bytes = buf.getvalue()
+
+    # 4) Cortes SOMETER (del dossier ya foliado)
+    cortes: Dict[str, bytes] = {}
+    lector = PdfReader(io.BytesIO(pdf_bytes))
+    for numero, (p_ini, p_fin, hijos, p_sep, an) in cortes_idx.items():
+        cw = PdfWriter()
+        desde = p_sep if (incluir_separadoras and incluir_separadora_en_cortes) else p_ini
+        for i in range(desde, p_fin + 1):
+            cw.add_page(lector.pages[i])
+        if len(hijos) > 1:
+            for t, pg in hijos:
+                cw.add_outline_item(t, pg - desde)
+        b = io.BytesIO()
+        cw.write(b)
+        cortes[f"{_limpiar_nombre(str(numero))}. {_limpiar_nombre(an['titulo'])}.pdf"] = b.getvalue()
+    for fila in plan:
+        fila["Archivo SOMETER"] = f"{_limpiar_nombre(str(fila['Anexo']))}. {_limpiar_nombre(fila['Título del anexo'])}.pdf"
+    return {"pdf": pdf_bytes, "plan": plan, "cortes": cortes, "total_folios": total_folios,
+            "total_paginas": pag_actual, "avisos": avisos,
+            "rangos_anexo": {str(a["numero"]): _rango(a["ini"], a["fin"]) for a in modelo}}
+
+
+def plan_a_excel(plan: List[dict], rangos_anexo: Dict[str, str], total_folios: int) -> bytes:
+    """Excel con (1) el plan completo de folios y (2) el resumen por anexo para la columna FOLIO del formulario."""
+    import pandas as pd
+    out = io.BytesIO()
+    df = pd.DataFrame(plan)
+    resumen = df.groupby("Anexo", sort=False).agg(**{"Título": ("Título del anexo", "first"), "Páginas": ("Páginas", "sum"),
+                                                     "Folio inicial": ("Folio inicial", "min"), "Folio final": ("Folio final", "max")}).reset_index()
+    resumen["FOLIO (para el formulario)"] = resumen["Anexo"].astype(str).map(rangos_anexo)
+    with pd.ExcelWriter(out, engine="openpyxl") as xw:
+        resumen.to_excel(xw, sheet_name="Folios por anexo", index=False)
+        df.to_excel(xw, sheet_name="Plan completo", index=False)
+        pd.DataFrame([{"Total de folios del dossier": total_folios}]).to_excel(xw, sheet_name="Total", index=False)
+        for ws in xw.book.worksheets:
+            ws.freeze_panes = "A2"
+            for col in ws.columns:
+                ancho = max(len(str(c.value)) if c.value is not None else 0 for c in col[:80])
+                ws.column_dimensions[col[0].column_letter].width = min(max(ancho + 2, 10), 60)
+    return out.getvalue()
+
+
+def detectar_tipo_por_nombre(nombre: str) -> str:
+    """'traduccion' si el nombre sugiere versión en español; si no, 'original' (siempre editable por el usuario)."""
+    n = re.sub(r"[_\-\.]+", " ", unicodedata.normalize("NFD", str(nombre)).encode("ascii", "ignore").decode().upper())
+    if re.search(r"\b(TRAD|TRADUCCION|TRADUCIDO|ESPANOL|SPANISH|CASTELLANO)\b", n) or re.search(r"\bES\b$", re.sub(r"\bPDF\b", "", n).strip()):
+        return "traduccion"
+    return "original"
