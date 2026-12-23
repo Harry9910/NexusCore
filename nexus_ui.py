@@ -530,9 +530,40 @@ def _paso_verificar(ns):
             st.rerun()
 
 
+def _preparar_agentes(ctx: dict):
+    """Carga los interruptores del panel de agentes (si ese módulo no está o falla, todos los revisores siguen encendidos)."""
+    try:
+        import nexus_agentes as na
+        na.preparar_sesion(st.session_state, lambda: na.crear_persistencia(ctx.get("obtener_o_crear_hoja")))
+    except Exception:
+        pass
+
+
+def _equipo_calidad():
+    """Qué corre hoy según el panel de agentes: (lista para revisar_tabla o None si corren todos, ¿auditor encendido?, claves apagadas).
+    Ante cualquier duda corre todo: apagar un control es siempre una decisión explícita del administrador."""
+    try:
+        import nexus_agentes as na
+        activos, auditor = na.calidad_activos(st.session_state)
+        apagados = tuple(k for k in na.CLAVES_REVISORES if activos is not None and k not in activos)
+        return activos, bool(auditor), apagados + (() if auditor else ("auditor",))
+    except Exception:
+        return None, True, ()
+
+
+def _aviso_apagados(apagados, donde: str):
+    """Avisa qué revisores no corrieron: sin esto, «Listo para cargar» parecería querer decir más de lo que dice."""
+    if not apagados:
+        return
+    import nexus_calidad as nq
+    nombres = ", ".join(nq.NOMBRE_AGENTE.get(k, k) for k in apagados)
+    st.warning(f"⏸ Hay controles apagados por el administrador ({nombres}). {donde}")
+
+
 def _paso_calidad():
     import nexus_calidad as nq
     ss = st.session_state
+    agentes, _auditor, apagados = _equipo_calidad()
     st.markdown("##### 🧪 4. Control de calidad — equipo de revisores")
     vacios = nq.campos_vacios(ss["cod_tabla"])
     if not vacios.empty:
@@ -542,20 +573,27 @@ def _paso_calidad():
                        "la descripción de unidad mínima sale de tu lista GMDN; el GMDN y el UDI-DI salen de la búsqueda o los escribes tú.")
     st.caption("Siete revisores independientes miran la tabla desde ángulos distintos antes de que algo salga hacia INVIMA: "
                + " · ".join(n for _, n, _ in nq.AGENTES) + ". Ninguno cambia un código; solo avisan.")
+    _aviso_apagados(apagados, "Lo que ellos revisan no se mirará en esta revisión.")
     if st.button("🧪 Ejecutar el equipo de revisores", key="cod_btn_qc", use_container_width=True, type="primary"):
         with st.spinner("Los revisores están trabajando…"):
-            ss["cod_h"] = nq.revisar_tabla(ss["cod_tabla"], listas=_listas_vigentes(), gmdn_ref=ss.get("gmdn_ref") or None)
+            ss["cod_h"] = nq.revisar_tabla(ss["cod_tabla"], listas=_listas_vigentes(), gmdn_ref=ss.get("gmdn_ref") or None, agentes=agentes)
             ss["cod_h_firma"] = _firma(ss["cod_tabla"])
+            ss["cod_h_apagados"] = apagados
     h = ss.get("cod_h")
     if h is None:
         st.info("Todavía no se ha ejecutado la revisión. Se corre sola al generar los archivos, pero conviene verla antes.")
         return
     if ss.get("cod_h_firma") != _firma(ss["cod_tabla"]):
         st.warning("La tabla cambió después de la última revisión: vuelve a ejecutarla para ver el estado real.")
-    equipo = nq.conteo_por_agente(h)
+    apagados_h = tuple(ss.get("cod_h_apagados", ()))
+    if apagados_h != apagados:
+        st.warning("El administrador cambió qué controles están encendidos desde la última revisión: vuelve a ejecutarla para ver el estado real.")
+    equipo = nq.conteo_por_agente(h, apagados=apagados_h)
     resumen = nq.resumen_por_registro(ss["cod_tabla"], h)
     n_err = int(equipo["Errores"].sum())
     n_adv = int(equipo["Advertencias"].sum())
+    if apagados_h:
+        st.caption("«Listo para cargar» significa solo que los controles que estuvieron encendidos no encontraron errores.")
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Registros listos", f"{int((resumen['Estado'].str.startswith('✅')).sum())} / {len(resumen)}")
     k2.metric("Errores", n_err)
@@ -584,6 +622,7 @@ def _paso_entregables(ctx, ns, nc):
     import nexus_calidad as nq
     import nexus_invima as ni
     ss = st.session_state
+    agentes, auditor, apagados = _equipo_calidad()
     clientes = sorted({c for c in ss["cod_tabla"]["Cliente"].tolist() if c.strip()})
     st.markdown("##### 📥 5. Entregables")
     with st.container(border=True):
@@ -619,6 +658,7 @@ def _paso_entregables(ctx, ns, nc):
             ss["cod_plantilla_info"] = None
         solo_cod = st.checkbox("Incluir solo las referencias que ya tienen UDI-DI", value=False, key="cod_solo_cod",
                                help="Por defecto van todas las referencias; las que no tienen código se marcan en la revisión (y van al libro de faltantes).")
+        _aviso_apagados(apagados, "Los archivos se generan igual, pero sin esas revisiones.")
         if st.button("📦 Generar los archivos de INVIMA", key="cod_btn_zip", use_container_width=True, type="primary"):
             if modo.startswith("La oficial") and plantilla is None:
                 st.error("Sube primero la plantilla oficial (o elige la base incluida).")
@@ -627,10 +667,10 @@ def _paso_entregables(ctx, ns, nc):
                 try:
                     upd, cerrar = _barra("Generando archivos…")
                     with st.spinner("Revisando y generando…"):
-                        h = nq.revisar_tabla(ss["cod_tabla"], listas=_listas_vigentes(), gmdn_ref=ss.get("gmdn_ref") or None)
-                        ss["cod_h"], ss["cod_h_firma"] = h, _firma(ss["cod_tabla"])
+                        h = nq.revisar_tabla(ss["cod_tabla"], listas=_listas_vigentes(), gmdn_ref=ss.get("gmdn_ref") or None, agentes=agentes)
+                        ss["cod_h"], ss["cod_h_firma"], ss["cod_h_apagados"] = h, _firma(ss["cod_tabla"]), apagados
                         archivos, resumen, aud = ns.archivos_invima(ss["cod_tabla"], plantilla=plantilla, solo_con_codigo=solo_cod, hallazgos=h,
-                                                                    progreso=lambda a, b: upd(a, b))
+                                                                    progreso=lambda a, b: upd(a, b), auditar=auditor)
                     cerrar()
                     if not archivos:
                         ss["cod_zip"] = None
@@ -641,7 +681,8 @@ def _paso_entregables(ctx, ns, nc):
                             st.warning("No hay filas para generar (revisa que la tabla tenga registro y, si marcaste la casilla, UDI-DI).")
                     else:
                         ss["cod_zip"] = {"zip": ni.empaquetar_zip(archivos), "resumen": resumen, "aud": aud,
-                                         "nombre": f"archivos_INVIMA_{_ahora()}.zip", "n": len(archivos), "firma": _firma(ss["cod_tabla"])}
+                                         "nombre": f"archivos_INVIMA_{_ahora()}.zip", "n": len(archivos), "firma": _firma(ss["cod_tabla"]),
+                                         "auditor": auditor, "apagados": apagados}
                         if ctx.get("registrar_log"):
                             try:
                                 ctx["registrar_log"](ctx.get("usuario", ""), f"Estándar semántico — archivos INVIMA ({len(archivos)} registros)", len(archivos))
@@ -660,8 +701,12 @@ def _paso_entregables(ctx, ns, nc):
             if not z["aud"].empty:
                 st.error("⛔ El auditor encontró diferencias entre la tabla y el archivo generado. NO los cargues; genera de nuevo o avísame.")
                 st.dataframe(z["aud"].drop(columns=["fila"], errors="ignore"), hide_index=True, use_container_width=True)
-            else:
+            elif z.get("auditor", True):
                 st.success("✅ El auditor releyó cada archivo con dos lectores distintos y todo coincide con la tabla.")
+            else:
+                st.warning("⏸ El auditor estaba apagado: estos archivos NO se releyeron contra la tabla. Revísalos tú antes de cargarlos a INVIMA.")
+            if z.get("apagados") and not (z["apagados"] == ("auditor",)):
+                st.warning("Al generar estos archivos había revisores apagados: «Listo para cargar» no cuenta lo que ellos miraban.")
             if z["resumen"]["Archivo"].astype(str).str.startswith("—").any():
                 st.warning("Hay registro(s) SIN archivo (están en la tabla con «— (no generado)»): mira el motivo en «Auditoría del archivo».")
             if (z["resumen"]["Borrador"] == "Sí").any():
@@ -725,6 +770,7 @@ def render_tab_codigos(ctx: dict):
     for k, v in (("cod_base", None), ("cod_tabla", None), ("cod_ver", 0), ("cod_rev", None), ("cod_msg", ""), ("cod_libro", None),
                  ("cod_h", None), ("cod_h_firma", ""), ("cod_zip", None), ("gmdn_ref", {}), ("cod_plantilla_info", None)):
         ss.setdefault(k, v)
+    _preparar_agentes(ctx)
     st.markdown(
         "<p style='color:#475569;'>Busca los <b>UDI-DI</b> y los <b>GMDN</b> de las referencias, completa los atributos que pide INVIMA y arma "
         "<b>un archivo de la plantilla por cada registro sanitario</b>, revisado por un equipo de controles automáticos. "
@@ -790,7 +836,8 @@ def render_diagnostico(ctx: dict):
 
     st.markdown("##### 🧩 Archivos de la aplicación")
     filas = []
-    for mod in ("nexus_codigos", "nexus_semantico", "nexus_invima", "nexus_calidad", "nexus_dossier", "nexus_ui"):
+    for mod in ("nexus_codigos", "nexus_semantico", "nexus_invima", "nexus_calidad", "nexus_dossier", "nexus_ui",
+                "nexus_fm007_datos", "nexus_tramite", "nexus_cvl", "nexus_agentes", "nexus_mesa_ui"):
         try:
             m = importlib.import_module(mod)
             filas.append({"Archivo": mod + ".py", "Estado": "✅ cargado", "Versión": getattr(m, "VERSION", getattr(m, "VERSION_MOTOR", "—"))})

@@ -4393,6 +4393,18 @@ def _llamar_gemini_api(system_prompt, mensajes, modelo=MODELO_IA_CALIDAD, max_to
     return texto
 
 
+def _ia_leer_documento(system_prompt, mensaje, pdf_bytes):
+    """Lectura de un PDF con Gemini para los agentes de documento (la IA solo lee y cita; las reglas las aplica Python)."""
+    return _llamar_gemini_api(system_prompt=system_prompt, mensajes=[{"role": "user", "content": mensaje}],
+                              max_tokens=3000, pdf_bytes=pdf_bytes, timeout=90)
+
+
+def _contexto_mesa():
+    """Lo que necesitan las pantallas de la Mesa de trámite y del panel de agentes (nexus_mesa_ui.py) de esta app."""
+    return {"usuario": st.session_state.get("usuario_activo_real", ""), "ia_leer": _ia_leer_documento,
+            "obtener_o_crear_hoja": _obtener_o_crear_hoja}
+
+
 def _obtener_o_crear_hoja(nombre_hoja, encabezados):
     client = get_gspread_client()
     doc = client.open_by_key(SHEET_ID)
@@ -5366,6 +5378,7 @@ else:
 
         nav_items = [
             ("🏠 Menú Principal",       "Inicio"),
+            ("🗂️ Mesa de trámite",      "MesaTramite"),
             ("📗 Estándar Semántico",   "EstandarSemantico"),
             ("✅ Registros Sanitarios", "ValidacionRS"),
             ("🔢 Codificación",          "Codificacion"),
@@ -5390,6 +5403,10 @@ else:
             )
             if st.button("👥 Panel de Administración", key="nav_Admin", use_container_width=True):
                 st.session_state["seccion_activa"] = "Admin"
+                st.rerun()
+            st.markdown("<div style='margin-top:8px'></div>", unsafe_allow_html=True)
+            if st.button("🤖 Panel de agentes", key="nav_AdminAgentes", use_container_width=True):
+                st.session_state["seccion_activa"] = "AdminAgentes"
                 st.rerun()
 
         st.markdown("<br><br>", unsafe_allow_html=True)
@@ -5431,7 +5448,7 @@ else:
         st.markdown('</div>', unsafe_allow_html=True)
 
     # Si la sesión quedó en una pantalla que ya no existe (p. ej. «DocumentacionPostVenta» de la versión anterior), se vuelve al menú.
-    if st.session_state["seccion_activa"] not in ({sec for _, sec in nav_items} | {"Perfil", "Admin"}):
+    if st.session_state["seccion_activa"] not in ({sec for _, sec in nav_items} | {"Perfil", "Admin", "AdminAgentes"}):
         st.session_state["seccion_activa"] = "Inicio"
 
     # ==========================================================
@@ -5500,6 +5517,14 @@ else:
         st.markdown("<p style='color:#475569;margin-bottom:20px;'>Seleccione una de las siguientes opciones:</p>", unsafe_allow_html=True)
 
         st.markdown("""
+            <div class="card-azul" style="border-left-color:#7c3aed;">
+                <h4>🗂️ Mesa de trámite</h4>
+                <p>Elige el trámite y te dice qué hojas del FM007 se usan, qué documentos reunir (con sus condiciones) y la tarifa; recorta el formulario y revisa documentos, como el CVL, con agentes.</p>
+            </div>""", unsafe_allow_html=True)
+        if st.button("🗂️ Ingresar a la Mesa de trámite", key="btn_mesa", use_container_width=True):
+            st.session_state["seccion_activa"] = "MesaTramite"; st.rerun()
+
+        st.markdown("""
             <div class="card-azul">
                 <h4>1. Estándar Semántico</h4>
                 <p>Busca y verifica los códigos UDI-DI y GMDN (AccessGUDID, EUDAMED, FDA, China), arma los archivos para INVIMA y revisa errores automáticamente.</p>
@@ -5539,6 +5564,14 @@ else:
                 </div>""", unsafe_allow_html=True)
             if st.button("👥 Ir al Panel de Administración", key="btn_admin", use_container_width=True):
                 st.session_state["seccion_activa"] = "Admin"; st.rerun()
+
+            st.markdown("""
+                <div class="card-roja">
+                    <h4>🤖 5. Panel de agentes</h4>
+                    <p>Cómo trabaja cada agente (mesa, riesgo, documentos y revisores del Estándar Semántico): enciéndelos o apágalos y mira cómo les ha ido.</p>
+                </div>""", unsafe_allow_html=True)
+            if st.button("🤖 Ir al Panel de agentes", key="btn_admin_agentes", use_container_width=True):
+                st.session_state["seccion_activa"] = "AdminAgentes"; st.rerun()
 
     # ==========================================================
     # VISTA 2: ESTÁNDAR SEMÁNTICO
@@ -5598,6 +5631,7 @@ else:
                     "registrar_log": registrar_log,
                     "usuario": st.session_state.get("usuario_activo_real", ""),
                     "gemini": _llamar_gemini_api,
+                    "obtener_o_crear_hoja": _obtener_o_crear_hoja,
                 })
             except ImportError as _e_nx:
                 st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_codigos.py, nexus_semantico.py, "
@@ -7982,6 +8016,32 @@ else:
                         key="rs_dl_portafolio", use_container_width=True
                     )
 
+
+    # ==========================================================
+    # VISTA 3B: MESA DE TRÁMITE (plan del trámite, FM007 recortado y revisión de documentos con agentes)
+    # ==========================================================
+    elif st.session_state["seccion_activa"] == "MesaTramite":
+        st.markdown("<h3 style='color:#0b1d3a;margin-bottom:4px;'>🗂️ Mesa de trámite</h3>", unsafe_allow_html=True)
+        try:
+            from nexus_mesa_ui import render_mesa_tramite as _render_mesa
+            _render_mesa(_contexto_mesa())
+        except ImportError as _e_mesa:
+            st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_fm007_datos.py, nexus_tramite.py, nexus_cvl.py, "
+                     f"nexus_agentes.py y nexus_mesa_ui.py. Detalle: {_e_mesa}")
+
+    # ==========================================================
+    # VISTA 3C: PANEL DE AGENTES (solo administrador)
+    # ==========================================================
+    elif st.session_state["seccion_activa"] == "AdminAgentes":
+        if not es_admin:
+            st.error("🔒 Acceso denegado."); st.stop()
+        st.markdown("<h3 style='color:#991b1b;margin-bottom:4px;'>🤖 Panel de agentes</h3>", unsafe_allow_html=True)
+        try:
+            from nexus_mesa_ui import render_panel_agentes as _render_panel_agentes
+            _render_panel_agentes(_contexto_mesa())
+        except ImportError as _e_ag:
+            st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_fm007_datos.py, nexus_tramite.py, nexus_cvl.py, "
+                     f"nexus_agentes.py y nexus_mesa_ui.py. Detalle: {_e_ag}")
 
     # ==========================================================
     # VISTA 4: PANEL ADMIN

@@ -559,10 +559,14 @@ def resumen_por_registro(df: pd.DataFrame, hallazgos: pd.DataFrame) -> pd.DataFr
     return pd.DataFrame(filas, columns=cols)
 
 
-def conteo_por_agente(hallazgos: pd.DataFrame) -> pd.DataFrame:
-    """Para el tablero del equipo: por agente, cuántos errores / advertencias / info y su semáforo."""
+def conteo_por_agente(hallazgos: pd.DataFrame, apagados=None) -> pd.DataFrame:
+    """Para el tablero del equipo: por agente, cuántos errores / advertencias / info y su semáforo.
+    `apagados`: claves de los agentes que NO corrieron (se muestran como «⏸ apagado», nunca como ✅: no revisaron nada)."""
     filas = []
     for clave, nombre, desc in AGENTES:
+        if apagados and clave in apagados:
+            filas.append({"Agente": nombre, "Qué revisa": desc, "Errores": 0, "Advertencias": 0, "Info": 0, "Semáforo": "⏸ apagado"})
+            continue
         h = hallazgos[hallazgos["Agente"] == nombre] if not hallazgos.empty else hallazgos
         sev = h["Severidad"].map(_sev_limpia) if not h.empty else pd.Series(dtype=str)
         ne, na, ni_ = int((sev == ERROR).sum()), int((sev == ADV).sum()), int((sev == INFO).sum())

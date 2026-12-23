@@ -829,11 +829,12 @@ def _grupos_por_registro(df: pd.DataFrame) -> list:
 
 
 def archivos_invima(df: pd.DataFrame, plantilla: Optional[bytes] = None, solo_con_codigo: bool = False,
-                    hallazgos=None, progreso=None) -> tuple:
+                    hallazgos=None, progreso=None, auditar: bool = True) -> tuple:
     """Genera un .xlsx de la plantilla de INVIMA por cada (cliente, registro) de la tabla y audita cada archivo releyéndolo.
     Devuelve ({ruta_en_zip: bytes}, DataFrame resumen, DataFrame de hallazgos del auditor).
     `hallazgos`: resultado de la revisión de calidad; si un registro tiene errores el archivo se marca como _BORRADOR.
-    `progreso(i, total)`: función opcional para mostrar el avance (cada registro puede tardar unos segundos con la plantilla oficial)."""
+    `progreso(i, total)`: función opcional para mostrar el avance (cada registro puede tardar unos segundos con la plantilla oficial).
+    `auditar`: False cuando el administrador apagó al auditor; el archivo se genera igual, pero no se relee y el resumen lo dice."""
     import nexus_calidad as nq
     import nexus_invima as ni
     info_pl = ni.analizar_plantilla(plantilla) if plantilla else None
@@ -883,11 +884,15 @@ def archivos_invima(df: pd.DataFrame, plantilla: Optional[bytes] = None, solo_co
             ruta = base_ruta.replace(".xlsx", f"_{k}.xlsx")
             k += 1
         archivos[ruta] = datos
-        aud = nq.auditar_archivo(filas, datos, registro=reg, cliente=cli, listas=listas)
-        auditoria += aud
-        n_err = sum(1 for a in aud if a["Severidad"] == nq.ERROR)
+        if auditar:
+            aud = nq.auditar_archivo(filas, datos, registro=reg, cliente=cli, listas=listas)
+            auditoria += aud
+            n_err = sum(1 for a in aud if a["Severidad"] == nq.ERROR)
+            texto_aud = "✅ Coincide con la tabla" if not n_err else f"⛔ {n_err} diferencia(s)"
+        else:
+            texto_aud = "⏸ Auditor apagado: el archivo no se releyó contra la tabla"
         resumen.append({"Cliente": cli, "Registro": reg, "Archivo": ruta, "Filas": len(filas), "Borrador": "Sí" if borrador else "No",
-                        "Auditoría del archivo": "✅ Coincide con la tabla" if not n_err else f"⛔ {n_err} diferencia(s)",
+                        "Auditoría del archivo": texto_aud,
                         "Tamaño (KB)": round(len(datos) / 1024)})
     h = pd.DataFrame(auditoria, columns=nq.COLS_HALLAZGOS)
     if not h.empty:

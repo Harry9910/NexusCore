@@ -1,0 +1,498 @@
+# -*- coding: utf-8 -*-
+"""
+nexus_agentes.py — El equipo de agentes de NexusCore (sin Streamlit): quién es cada uno, si está encendido y cómo le ha ido.
+
+Organigrama (cada uno recibe lo que le pasa el de arriba):
+    Tú (gerente general)
+     └─ 🗂️ Mesa de trámite ......... «gerente de asuntos regulatorios»: qué hojas del FM007 y qué anexos aplican a cada trámite
+         └─ ⚖️ Agente de riesgo .... según el riesgo, qué numerales corren (y cuáles no)
+             └─ 📄 Agentes de documento ... uno por tipo de documento (hoy: CVL); cada uno con sus parámetros
+    Estándar Semántico:  🧪 siete revisores independientes del archivo de códigos (formato, coherencia, vocabulario, fuentes, GMDN, completitud, auditor)
+
+Los interruptores se guardan en una hoja de Google («Agentes», solo se agregan filas: queda quién cambió qué y cuándo) y las corridas y
+valoraciones («acertó», «falsa alarma», «se le pasó algo») en otra («AgentesLog»). Si la hoja no responde, todo sigue funcionando con
+los valores por defecto y los cambios valen solo para esa sesión (se avisa).
+"""
+from __future__ import annotations
+
+VERSION = "1.0"
+
+import datetime
+import time
+import uuid
+from collections import Counter
+from dataclasses import dataclass, replace
+from typing import Callable, Dict, List, Optional, Tuple
+
+G_GERENCIA, G_RIESGO, G_DOCUMENTO, G_CALIDAD = "gerencia", "riesgo", "documento", "calidad"
+NOMBRE_GRUPO = {G_GERENCIA: "Gerencia", G_RIESGO: "Riesgo", G_DOCUMENTO: "Agentes de documento", G_CALIDAD: "Revisores del Estándar Semántico"}
+ORDEN_GRUPOS = (G_GERENCIA, G_RIESGO, G_DOCUMENTO, G_CALIDAD)
+
+ACTIVO, PLANEADO = "activo", "planeado"
+
+# valoraciones que se pueden registrar sobre lo que hizo un agente
+ACERTO, FALSA_ALARMA, OMISION = "acerto", "falsa_alarma", "omision"
+ETIQUETA_RETRO = {ACERTO: "✅ Acertó", FALSA_ALARMA: "❌ Falsa alarma", OMISION: "⚠️ Se le pasó algo"}
+
+
+@dataclass(frozen=True)
+class Agente:
+    clave: str
+    nombre: str
+    grupo: str
+    resumen: str
+    reglas: Tuple[str, ...] = ()
+    recibe_de: Tuple[str, ...] = ()
+    si_se_apaga: str = ""
+    estado: str = ACTIVO          # activo (ya construido) | planeado (todavía no existe)
+    fijo: bool = False            # no se puede apagar
+    usa_ia: bool = False
+    numerales: str = ""           # dónde aparece en el formulario («DM 4 · EB 4»)
+    criterios_tree: str = ""      # criterio de Tree ya definido (para los que aún no se construyen)
+
+    @property
+    def construido(self) -> bool:
+        return self.estado == ACTIVO
+
+
+# =============================================================================================
+#  El registro de agentes
+# =============================================================================================
+# Copia de respaldo de los revisores de nexus_calidad (solo se usa si ese módulo no se puede importar; el test la compara con el real)
+_REVISORES_RESPALDO = (
+    ("formato", "🔤 Formato", "UDI-DI y GMDN: caracteres, longitud, dígito de control GS1 y coherencia con la agencia emisora."),
+    ("coherencia", "🧩 Coherencia", "Códigos repetidos dentro de un registro, referencias escritas distinto, alternos repetidos."),
+    ("vocabulario", "📚 Vocabulario INVIMA", "Empaque, unidad, agencia y catálogo exactamente como en las listas desplegables de la plantilla."),
+    ("fuentes", "🔬 Fuentes", "De dónde salió cada código y qué dijo la verificación cruzada con las bases públicas."),
+    ("gmdn", "🧬 GMDN", "Código presente y vigente (si cargas tu lista GMDN) y definición para la unidad mínima de consumo."),
+    ("completitud", "📋 Completitud", "Campos obligatorios de la plantilla en cada referencia."),
+    ("auditor", "🧾 Auditor del archivo", "Relee el archivo generado y lo compara celda por celda con la tabla validada."),
+)
+CLAVES_REVISORES = ("formato", "coherencia", "vocabulario", "fuentes", "gmdn", "completitud")   # los que recibe nexus_calidad.revisar_tabla
+CLAVE_AUDITOR = "auditor"
+
+# Criterios de Tree que Harry ya definió para documentos que todavía no tienen su agente
+CRITERIOS_TREE = {
+    "PODER": "Solo hace falta si un tercero radica como apoderado; si Tree radica a nombre del cliente no aplica.",
+    "PAGO": "Desde el 30 de noviembre de 2026 primero se somete y luego se paga (No. de consignación = N/A). El código de tarifa debe ser el mismo en la "
+            "Oficina Virtual, en INFORMACIÓN BÁSICA (C33) y en la hoja del producto.",
+    "ERL": "Basta la cámara de comercio cuando el titular del registro es colombiano; si es extranjero piden más. Con exención de tarifa por microempresa, "
+           "antes de la cámara de comercio van la carta del contador, la cédula y la tarjeta profesional.",
+    "ESTUDIOS TECNICOS": "El COA (certificado de análisis, numeral 9) se pide siempre.",
+    "MET ESTERILIZACION": "Si aplica, carta del fabricante con el método; si no aplica, carta que diga que el producto no lo requiere y que cumplen los protocolos "
+                          "de limpieza y desinfección (hay un modelo bilingüe en «5. DOCUMENTOS MODELO»).",
+    "ETIQUETAS INSERTOS": "En el numeral 14 van solo las etiquetas; los insertos y manuales van en el numeral 8 (dispositivos médicos).",
+}
+
+
+def _rangos(nums) -> str:
+    """{1,2,3,4,17,18} -> «1–4, 17, 18»."""
+    xs = sorted(nums)
+    partes, i = [], 0
+    while i < len(xs):
+        j = i
+        while j + 1 < len(xs) and xs[j + 1] == xs[j] + 1:
+            j += 1
+        partes.append(str(xs[i]) if j == i else (f"{xs[i]}, {xs[j]}" if j == i + 1 else f"{xs[i]}–{xs[j]}"))
+        i = j + 1
+    return ", ".join(partes)
+
+
+def _slug(sigla: str) -> str:
+    return sigla.lower().replace(" ", "_")
+
+
+def _reglas_riesgo() -> Tuple[str, ...]:
+    import nexus_tramite as nt
+    dm, eb = nt.NUMERALES["DM"], nt.NUMERALES["EB"]
+    return (
+        f"Dispositivo médico — riesgo I: numerales {_rangos(dm['I'])}; riesgo IIa: {_rangos(dm['IIA'])}; riesgo IIb y III: {_rangos(dm['IIB'])} (control previo).",
+        f"Equipo biomédico — riesgo I: numerales {_rangos(eb['I'])}; riesgo IIa: {_rangos(eb['IIA'])}; riesgo IIb y III: {_rangos(eb['IIB'])} "
+        "(permiso con control previo; los 21 a 23 solo para tecnología controlada).",
+        "Decreto 3275 de 2009: si el fabricante está en un país de referencia (Canadá, Japón, Australia, UE o EE. UU.) el formato homologa los numerales "
+        "9, 11 y 12 (riesgo I y IIa) y el 19 en dispositivos médicos IIb. En Tree el COA (numeral 9) se pide siempre.",
+        "Lo que depende del riesgo y no se sabe queda «por confirmar»: no se supone.",
+        "Avisa de la sigla del registro: equipo biomédico I/IIa lleva (DM) y el controlado (EBC) es de riesgo IIb/III; resonancia magnética = EBC riesgo IIa.",
+    )
+
+
+def _reglas_mesa() -> Tuple[str, ...]:
+    return (
+        "Elige la hoja del formulario FM007 según el trámite (los 13 de INFORMACIÓN BÁSICA 1.3) y deja a la vista solo esa y INFORMACIÓN BÁSICA.",
+        "Nunca borra hojas: las oculta (así no se rompen listas ni fórmulas) y no toca las que el formato ya trae ocultas (PROGRAMACION y LISTAS DESPLEGABLES PC).",
+        "En modificaciones activa los bloques según las letras elegidas; el documento que sirve a varios bloques se pide una sola vez.",
+        "Da el código de tarifa (nunca el valor: los montos que trae el formato están desactualizados).",
+        "Lo que depende de un dato que no se sabe queda «por confirmar»: nunca se supone.",
+        "Los requisitos condicionales se muestran siempre con su condición, aunque no apliquen.",
+        "No llena el formulario ni redacta correos si no se lo pides.",
+    )
+
+
+REGLAS_CVL = (
+    "1. Lo expide una autoridad sanitaria (no una cámara de comercio, un gremio, el propio fabricante, un notario ni un tercero).",
+    "2. Está apostillado. Si trae legalización consular en vez de apostille queda «por revisar»: decides tú.",
+    "3. El apostille corresponde a la misma persona que firma el CVL. Si no coincide es lo más grave y va de primero.",
+    "4. No lo firma un notario ni un tercero, ni trae intervención notarial.",
+    "5. Está vigente a la fecha de revisión; si el documento no declara vigencia, vale 1 año desde la expedición (art. 44, Decreto 4725 de 2005).",
+    "La IA solo lee y cita; el veredicto lo dan estas reglas. Si el PDF tiene texto, cada cita se busca literalmente en él.",
+    "Lo que no se puede leer queda en «REVISAR»: nunca se supone. El idioma no cuenta (las traducciones se hacen al final).",
+    "Opcional: comprueba que el CVL nombre el fabricante, el producto y las referencias del trámite (lo pide el formato).",
+)
+
+
+def _revisores_calidad() -> List[Tuple[str, str, str]]:
+    try:
+        import nexus_calidad as nq
+        return [(c, n, d) for c, n, d in nq.AGENTES]
+    except Exception:                                                   # noqa: BLE001 — sin pandas o con un módulo roto el panel igual se muestra
+        return list(_REVISORES_RESPALDO)
+
+
+def _construir_registro() -> List[Agente]:
+    from nexus_fm007_datos import DATOS
+    ag: List[Agente] = [
+        Agente("mesa", "🗂️ Mesa de trámite", G_GERENCIA,
+               "Gerente de asuntos regulatorios: define qué hojas del formulario y qué anexos aplican a cada trámite, y activa a los demás.",
+               _reglas_mesa(), (), "No se puede apagar: es la que organiza a todos los demás.", fijo=True),
+        Agente("riesgo", "⚖️ Agente de riesgo", G_RIESGO,
+               "Según el riesgo del producto, le dice a la mesa qué numerales corren y cuáles no.",
+               _reglas_riesgo(), ("mesa",),
+               "El plan deja de filtrar por riesgo: todo lo que depende de él aparece «por confirmar»."),
+        Agente("cvl", "📜 CVL — Certificado de Venta Libre", G_DOCUMENTO,
+               "Revisa un CVL con tus 5 criterios y dice SIRVE, NO SIRVE o REVISAR, solo con el porqué.",
+               REGLAS_CVL, ("mesa", "riesgo"),
+               "Los CVL se revisan a mano: el plan lo sigue pidiendo, pero no hay revisión automática.", usa_ia=True, numerales="DM 4 · EB 4"),
+    ]
+    # documentos que todavía no tienen agente: salen de los anexos del propio formulario
+    vistos: Dict[str, dict] = {}
+    for fam, clave in (("DM", "ANEXOS_DM"), ("EB", "ANEXOS_EB")):
+        for a in DATOS[clave]:
+            d = vistos.setdefault(a["sigla"], {"titulo": a["titulo"], "DM": [], "EB": []})
+            d[fam].append(a["n"])
+    for sigla, d in vistos.items():
+        if sigla == "CVL":
+            continue
+        num = " · ".join(f"{fam} {_rangos(d[fam])}" for fam in ("DM", "EB") if d[fam])
+        ag.append(Agente(_slug(sigla), f"📄 {d['titulo']}", G_DOCUMENTO, "Todavía no existe: se construye cuando definamos sus criterios.", (),
+                         ("mesa", "riesgo"), "(Aún no existe.)", estado=PLANEADO, numerales=num, criterios_tree=CRITERIOS_TREE.get(sigla, "")))
+    for clave, nombre, desc in _revisores_calidad():
+        ag.append(Agente(clave, nombre, G_CALIDAD, desc, (desc,), (),
+                         "Este revisor no corre y sus hallazgos no aparecen en el informe." if clave != CLAVE_AUDITOR
+                         else "El archivo se entrega sin releerlo contra la tabla validada."))
+    return ag
+
+
+_REGISTRO: Optional[List[Agente]] = None
+
+
+def registro() -> List[Agente]:
+    global _REGISTRO
+    if _REGISTRO is None:
+        _REGISTRO = _construir_registro()
+    return list(_REGISTRO)
+
+
+def agente(clave: str) -> Optional[Agente]:
+    return next((a for a in registro() if a.clave == clave), None)
+
+
+def agentes_de(grupo: str, solo_construidos: bool = False) -> List[Agente]:
+    return [a for a in registro() if a.grupo == grupo and (a.construido or not solo_construidos)]
+
+
+# =============================================================================================
+#  Guardar interruptores y valoraciones
+# =============================================================================================
+def ahora_texto() -> str:
+    """Hora de Colombia (UTC−5), ordenable como texto."""
+    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=-5)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+ENC_ESTADOS = ["Fecha", "Agente", "Activo", "Usuario"]
+ENC_EVENTOS = ["Fecha", "Usuario", "Agente", "Tipo", "Id", "Resultado", "Detalle"]
+HOJA_ESTADOS, HOJA_EVENTOS = "Agentes", "AgentesLog"
+
+
+class Persistencia:
+    """Dónde se guardan los interruptores y el historial. `aviso` dice algo cuando se está trabajando solo en memoria."""
+    aviso: str = ""
+
+    def leer_estados(self) -> Dict[str, bool]:
+        raise NotImplementedError
+
+    def guardar_estado(self, clave: str, activo: bool, usuario: str) -> None:
+        raise NotImplementedError
+
+    def registrar(self, evento: dict) -> None:
+        raise NotImplementedError
+
+    def leer_eventos(self) -> List[dict]:
+        raise NotImplementedError
+
+
+class PersistenciaMemoria(Persistencia):
+    def __init__(self):
+        self._estados: Dict[str, bool] = {}
+        self._eventos: List[dict] = []
+
+    def leer_estados(self):
+        return dict(self._estados)
+
+    def guardar_estado(self, clave, activo, usuario):
+        self._estados[clave] = bool(activo)
+
+    def registrar(self, evento):
+        self._eventos.append(dict(evento))
+
+    def leer_eventos(self):
+        return [dict(e) for e in self._eventos]
+
+
+class PersistenciaSheets(Persistencia):
+    """Hojas de Google: `obtener_hoja(nombre, encabezados)` devuelve (y crea si falta) la hoja, como `_obtener_o_crear_hoja` de la app.
+    Solo se agregan filas: el estado vigente de un agente es su fila más reciente."""
+
+    def __init__(self, obtener_hoja: Callable):
+        self._obtener = obtener_hoja
+
+    def leer_estados(self):
+        filas = self._obtener(HOJA_ESTADOS, ENC_ESTADOS).get_all_values()[1:]
+        est: Dict[str, bool] = {}
+        for f in filas:
+            if len(f) >= 3 and f[1].strip():
+                est[f[1].strip()] = f[2].strip().upper() == "TRUE"
+        return est
+
+    def guardar_estado(self, clave, activo, usuario):
+        self._obtener(HOJA_ESTADOS, ENC_ESTADOS).append_row([ahora_texto(), clave, "TRUE" if activo else "FALSE", usuario or ""], value_input_option="RAW")
+
+    def registrar(self, e):
+        self._obtener(HOJA_EVENTOS, ENC_EVENTOS).append_row(
+            [e.get("fecha") or ahora_texto(), e.get("usuario", ""), e.get("agente", ""), e.get("tipo", ""), e.get("id", ""), e.get("resultado", ""),
+             str(e.get("detalle", ""))[:300]], value_input_option="RAW")
+
+    def leer_eventos(self):
+        filas = self._obtener(HOJA_EVENTOS, ENC_EVENTOS).get_all_values()[1:]
+        out = []
+        for f in filas:
+            f = list(f) + [""] * (7 - len(f))
+            out.append({"fecha": f[0], "usuario": f[1], "agente": f[2], "tipo": f[3], "id": f[4], "resultado": f[5], "detalle": f[6]})
+        return out
+
+
+class PersistenciaConRespaldo(Persistencia):
+    """Usa la hoja de Google y, si falla, sigue en memoria (y avisa). Lo que no se pudo guardar queda en cola y se guarda apenas la hoja responda.
+    Tras un fallo no vuelve a llamar a la hoja durante `espera` segundos, para que una conexión caída no haga lenta toda la pantalla."""
+    MAX_PENDIENTES = 300
+
+    def __init__(self, principal: Persistencia, espera: float = 60.0, reloj: Callable[[], float] = time.time):
+        self.principal, self.respaldo = principal, PersistenciaMemoria()
+        self.espera, self._reloj, self._hasta = espera, reloj, 0.0
+        self._pendientes: List[Tuple[Callable, tuple]] = []
+        self._ultimo: Dict[str, bool] = {}          # últimos interruptores conocidos (de la hoja o cambiados en esta sesión)
+        self.aviso = ""
+
+    def _intentar(self, f, *a):
+        if self._reloj() < self._hasta:
+            return False, None
+        try:
+            while self._pendientes:                       # primero lo que quedó sin guardar
+                g, args = self._pendientes[0]
+                g(*args)
+                self._pendientes.pop(0)
+            r = f(*a)
+            self.aviso = ""
+            return True, r
+        except Exception as e:                                            # noqa: BLE001 — cualquier falla de red o de permisos
+            self._hasta = self._reloj() + self.espera
+            self.aviso = (f"No pude hablar con la hoja de Google ({type(e).__name__}): los cambios valen solo para esta sesión "
+                          "y se guardarán cuando la hoja responda.")
+            return False, None
+
+    def _encolar(self, f, *a):
+        if len(self._pendientes) < self.MAX_PENDIENTES:
+            self._pendientes.append((f, a))
+
+    def leer_estados(self):
+        ok, r = self._intentar(self.principal.leer_estados)
+        if ok:
+            self._ultimo = dict(r)
+            return r
+        return dict(self._ultimo)
+
+    def guardar_estado(self, clave, activo, usuario):
+        self._ultimo[clave] = bool(activo)
+        ok, _ = self._intentar(self.principal.guardar_estado, clave, activo, usuario)
+        if not ok:
+            self._encolar(self.principal.guardar_estado, clave, activo, usuario)
+
+    def registrar(self, evento):
+        self.respaldo.registrar(evento)
+        ok, _ = self._intentar(self.principal.registrar, evento)
+        if not ok:
+            self._encolar(self.principal.registrar, evento)
+
+    def leer_eventos(self):
+        ok, r = self._intentar(self.principal.leer_eventos)
+        return r if ok else self.respaldo.leer_eventos()
+
+
+def crear_persistencia(obtener_hoja: Optional[Callable] = None) -> Persistencia:
+    return PersistenciaConRespaldo(PersistenciaSheets(obtener_hoja)) if obtener_hoja else PersistenciaMemoria()
+
+
+# =============================================================================================
+#  Estado dentro de la sesión (`ss` es st.session_state o cualquier diccionario)
+# =============================================================================================
+KEY_ESTADO, KEY_PERS, KEY_STATS = "_ag_estado", "_ag_pers", "_ag_stats"
+TTL_ESTADOS = 300.0     # los interruptores se vuelven a leer de la hoja cada 5 minutos (así lo que cambia el administrador llega a los demás)
+TTL_STATS = 120.0
+
+
+def preparar_sesion(ss, fabrica: Optional[Callable[[], Persistencia]] = None, reloj: Callable[[], float] = time.time, ttl: float = TTL_ESTADOS,
+                    forzar: bool = False) -> Persistencia:
+    """Crea (la primera vez) el acceso a la hoja y carga los interruptores guardados. Nunca lanza."""
+    try:
+        pers = ss.get(KEY_PERS)
+        if pers is None:
+            pers = fabrica() if fabrica else PersistenciaMemoria()
+            ss[KEY_PERS] = pers
+        est = ss.get(KEY_ESTADO)
+        if forzar or est is None or reloj() - est["t"] > ttl:
+            try:
+                nuevos = pers.leer_estados()
+            except Exception:                                             # noqa: BLE001
+                nuevos = None
+            previos = est["valores"] if est else {}
+            ss[KEY_ESTADO] = {"valores": nuevos if nuevos is not None else previos, "t": reloj(),
+                              "ver": (est["ver"] if est else 0) + (1 if nuevos is not None and nuevos != previos else 0)}
+        return pers
+    except Exception:                                                     # noqa: BLE001
+        return PersistenciaMemoria()
+
+
+def _asegurar(ss) -> None:
+    """Garantiza que existan el acceso a la hoja y el diccionario de interruptores, sin leer nada de la hoja."""
+    if ss.get(KEY_PERS) is None:
+        ss[KEY_PERS] = PersistenciaMemoria()
+    if ss.get(KEY_ESTADO) is None:
+        ss[KEY_ESTADO] = {"valores": {}, "t": 0.0, "ver": 0}
+
+
+def estados(ss) -> Dict[str, bool]:
+    """Interruptor de cada agente: lo guardado, o el valor por defecto (los construidos encendidos, los planeados apagados)."""
+    guardado = (ss.get(KEY_ESTADO) or {}).get("valores", {})
+    res = {}
+    for a in registro():
+        res[a.clave] = True if a.fijo else (bool(guardado.get(a.clave, True)) if a.construido else False)
+    return res
+
+
+def version_estados(ss) -> int:
+    return (ss.get(KEY_ESTADO) or {}).get("ver", 0)
+
+
+def activo(ss, clave: str) -> bool:
+    return estados(ss).get(clave, False)
+
+
+def cambiar_estado(ss, clave: str, valor: bool, usuario: str = "") -> bool:
+    """Enciende o apaga un agente. Devuelve False si no se puede (no existe, es fijo o todavía no está construido)."""
+    a = agente(clave)
+    if a is None or a.fijo or not a.construido:
+        return False
+    _asegurar(ss)
+    cur = ss[KEY_ESTADO]
+    ss[KEY_ESTADO] = {"valores": {**cur["valores"], clave: bool(valor)}, "t": cur["t"], "ver": cur["ver"] + 1}
+    try:
+        ss[KEY_PERS].guardar_estado(clave, bool(valor), usuario)
+    except Exception:                                                     # noqa: BLE001 — guardar es un extra: la pantalla sigue
+        pass
+    ss.pop(KEY_STATS, None)
+    return True
+
+
+def aviso_persistencia(ss) -> str:
+    return getattr(ss.get(KEY_PERS), "aviso", "") or ""
+
+
+def calidad_activos(ss) -> Tuple[Optional[List[str]], bool]:
+    """Para el Estándar Semántico: (revisores encendidos, o None si lo están todos; ¿el auditor está encendido?)."""
+    try:
+        est = estados(ss)
+        act = [k for k in CLAVES_REVISORES if est.get(k, True)]
+        return (None if len(act) == len(CLAVES_REVISORES) else act), bool(est.get(CLAVE_AUDITOR, True))
+    except Exception:                                                     # noqa: BLE001 — ante cualquier duda corren todos
+        return None, True
+
+
+def construir_plan_con_agentes(ss, entrada):
+    """El plan de la mesa respetando los interruptores. Devuelve (plan, avisos)."""
+    import nexus_tramite as nt
+    avisos: List[str] = []
+    if not activo(ss, "riesgo") and entrada.riesgo:
+        entrada = replace(entrada, riesgo="")
+        avisos.append("El agente de riesgo está apagado: el plan no filtra por riesgo (lo que depende de él aparece «por confirmar»).")
+    return nt.construir_plan(entrada), avisos
+
+
+# ---- corridas y valoraciones -----------------------------------------------------------------
+def registrar_corrida(ss, clave: str, resultado: str, detalle: str = "", usuario: str = "") -> str:
+    """Anota que un agente trabajó (con su resultado). Devuelve el id de esa corrida, para valorarla después."""
+    id_ = uuid.uuid4().hex[:10]
+    try:
+        _asegurar(ss)
+        ss[KEY_PERS].registrar({"fecha": ahora_texto(), "usuario": usuario, "agente": clave, "tipo": "corrida", "id": id_, "resultado": resultado, "detalle": detalle})
+        ss.pop(KEY_STATS, None)
+    except Exception:                                                     # noqa: BLE001
+        pass
+    return id_
+
+
+def registrar_retro(ss, clave: str, valoracion: str, id_corrida: str = "", detalle: str = "", usuario: str = "") -> bool:
+    """«Acertó», «falsa alarma» o «se le pasó algo» sobre una corrida (o sobre el agente en general si no hay id). La última valoración de un id manda."""
+    if valoracion not in ETIQUETA_RETRO:
+        return False
+    try:
+        _asegurar(ss)
+        ss[KEY_PERS].registrar({"fecha": ahora_texto(), "usuario": usuario, "agente": clave, "tipo": "retro", "id": id_corrida or uuid.uuid4().hex[:10],
+                                "resultado": valoracion, "detalle": detalle})
+        ss.pop(KEY_STATS, None)
+        return True
+    except Exception:                                                     # noqa: BLE001
+        return False
+
+
+def calcular_estadisticas(eventos: List[dict]) -> Dict[str, dict]:
+    por: Dict[str, dict] = {}
+    for e in eventos:
+        a = por.setdefault(e.get("agente", ""), {"corridas": 0, "ultima": "", "veredictos": Counter(), "retro": {}})
+        if e.get("tipo") == "corrida":
+            a["corridas"] += 1
+            a["ultima"] = max(a["ultima"], e.get("fecha", ""))
+            a["veredictos"][e.get("resultado", "")] += 1
+        elif e.get("tipo") == "retro":
+            a["retro"][e.get("id") or f"_{len(a['retro'])}"] = e.get("resultado", "")      # la última valoración de cada id es la que vale
+    for a in por.values():
+        c = Counter(a["retro"].values())
+        a["acerto"], a["falsa_alarma"], a["omision"] = c[ACERTO], c[FALSA_ALARMA], c[OMISION]
+        total = a["acerto"] + a["falsa_alarma"] + a["omision"]
+        a["valoradas"] = total
+        a["pct_acierto"] = round(100 * a["acerto"] / total) if total else None
+        a["veredictos"] = dict(a["veredictos"])
+        del a["retro"]
+    return por
+
+
+def estadisticas(ss, forzar: bool = False, reloj: Callable[[], float] = time.time) -> Dict[str, dict]:
+    """Corridas y valoraciones por agente (se lee la hoja de Google como mucho cada 2 minutos)."""
+    cache = ss.get(KEY_STATS)
+    if cache and not forzar and reloj() - cache["t"] < TTL_STATS:
+        return cache["datos"]
+    _asegurar(ss)
+    try:
+        datos = calcular_estadisticas(ss[KEY_PERS].leer_eventos())
+    except Exception:                                                     # noqa: BLE001
+        datos = cache["datos"] if cache else {}
+    ss[KEY_STATS] = {"datos": datos, "t": reloj()}
+    return datos
