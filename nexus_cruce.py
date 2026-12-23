@@ -44,6 +44,13 @@ REGLAS_CCAA: Tuple[Regla, ...] = (
     ("fecha", "expedicion_fecha", "fecha de expedición"),
     ("fecha", "vigencia_vence", "fecha de vencimiento", "vigencia_valor"),
 )
+REGLAS_AUT: Tuple[Regla, ...] = (
+    ("fecha", "fecha_carta", "fecha de la carta"),
+    ("fecha", "vigencia_vence", "fecha de vencimiento", "vigencia_valor"),
+)
+REGLAS_ANEXO: Tuple[Regla, ...] = (
+    ("fecha", "fecha_doc", "fecha del documento"),
+)
 
 
 def _sin_tildes(s: str) -> str:

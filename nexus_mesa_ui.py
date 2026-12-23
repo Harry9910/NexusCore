@@ -2,7 +2,7 @@
 """
 nexus_mesa_ui.py — Pantallas de NexusCore para la Mesa de trámite y el panel de agentes (Streamlit).
 
-    render_mesa_tramite(ctx)    «🗂️ Mesa de trámite»: plan del trámite, FM007 recortado y revisión de documentos (agentes CVL, Cámara de Comercio y CCAA)
+    render_mesa_tramite(ctx)    «🗂️ Mesa de trámite»: plan del trámite, FM007 recortado y revisión de documentos (un agente por tipo de documento, con los datos del trámite compartidos)
     render_panel_agentes(ctx)   «🤖 Equipo de agentes» (lo ven todos los usuarios y cada uno enciende o apaga los suyos): quién es cada agente, su cara y cómo les ha ido
 
 `ctx` (lo entrega app.py; así este archivo no depende de nada de la app):
@@ -32,6 +32,7 @@ import streamlit as st
 import nexus_agentes as na
 import nexus_cvl as ncv
 import nexus_doc as nd
+import nexus_refs as nr
 import nexus_tramite as nt
 
 CSS = """<style>
@@ -476,14 +477,112 @@ def _si_no(v) -> str:
     return "Sí" if v is True else ("No" if v is False else "No se sabe")
 
 
+_TR = "mesa_datos_tr"          # los datos del trámite viven aquí: los widgets sueltos se borran al cambiar de pantalla y esta copia no
+
+
+def _campo_tramite(clave: str, etiqueta: str, alto: int = 0, ayuda: str = "", marcador: str = "") -> str:
+    """Un cuadro de los datos del trámite. El valor se guarda aparte para que no se pierda al ir a otra pantalla y volver."""
+    ss = st.session_state
+    guardado = ss.setdefault(_TR, {})
+    key = f"mesa_tr_{clave}"
+    if key not in ss:
+        ss[key] = guardado.get(clave, "")
+    if alto:
+        v = st.text_area(etiqueta, key=key, height=alto, help=ayuda or None, placeholder=marcador or None)
+    else:
+        v = st.text_input(etiqueta, key=key, help=ayuda or None, placeholder=marcador or None)
+    guardado[clave] = v
+    return v
+
+
+def _quitar_no_estan():
+    """Deja en la lista de referencias solo las que algún CVL revisado no descartó (guarda la lista anterior para poder deshacer)."""
+    ss = st.session_state
+    quitar = {ncv._alnum(x) for x in (ss.get("mesa_cvl_no_estan") or [])}
+    if not quitar:
+        return
+    actuales = nr.parsear(ss.get("mesa_tr_refs", ""))
+    ss["mesa_tr_refs_antes"] = ss.get("mesa_tr_refs", "")
+    ss["mesa_tr_refs"] = "\n".join(x for x in actuales if ncv._alnum(x) not in quitar)
+    ss.setdefault(_TR, {})["refs"] = ss["mesa_tr_refs"]
+
+
+def _guardar_no_estan(lista: list):
+    """Guarda qué referencias descartó el CVL y, si cambió, vuelve a dibujar la pantalla: el bloque de datos va arriba y ya se dibujó con la lista anterior."""
+    ss = st.session_state
+    if list(ss.get("mesa_cvl_no_estan") or []) != list(lista):
+        ss["mesa_cvl_no_estan"] = list(lista)
+        st.rerun()
+
+
+def _deshacer_quitar():
+    ss = st.session_state
+    if "mesa_tr_refs_antes" in ss:
+        ss["mesa_tr_refs"] = ss.pop("mesa_tr_refs_antes")
+        ss.setdefault(_TR, {})["refs"] = ss["mesa_tr_refs"]
+
+
+def _datos_tramite() -> dict:
+    """El bloque único de «Datos del trámite» de todos los agentes de documento. Devuelve lo que la persona escribió, tal como lo reciben los agentes."""
+    ss = st.session_state
+    guardado = ss.setdefault(_TR, {})
+    if "mesa_tr_abierto" not in ss:                      # abierto la primera vez; se decide una sola vez por sesión para que no se pliegue mientras la persona escribe
+        ss["mesa_tr_abierto"] = not any(guardado.get(k) for k in ("fab", "prod", "refs"))
+    with st.expander("📋 Datos del trámite: se escriben una sola vez y los usan todos los agentes (opcional)", expanded=bool(ss["mesa_tr_abierto"])):
+        st.caption("Con esto cada agente comprueba que el documento sea del fabricante, del producto y de las referencias del trámite. Lo que dejes en blanco no se comprueba. "
+                   "Las referencias son las que ampara el CVL: **todos los documentos se revisan contra ellas** (el catálogo debe traerlas todas; el certificado de análisis o la "
+                   "declaración de otro modelo no necesariamente).")
+        a, b = st.columns(2)
+        with a:
+            fab = _campo_tramite("fab", "Fabricante(s) del trámite (uno por línea)", alto=80)
+        with b:
+            prod = _campo_tramite("prod", "Producto (como lo llama el fabricante)", marcador="Por ejemplo: escáner intraoral")
+            st.caption("El fabricante y el producto sirven para ver si el documento es de ellos.")
+        refs = _campo_tramite("refs", "Referencias del trámite: una por línea, o separadas por comas", alto=120,
+                              ayuda="Pega aquí las referencias que ya confirmaste en el CVL (pueden ser cientos).")
+        st.caption(f"{len(nr.parsear(refs))} referencia(s)" if nr.parsear(refs) else "Sin referencias")
+        c, d = st.columns(2)
+        with c:
+            imp = _campo_tramite("imp", "Importador(es): «Razón social | Dirección | NIT», uno por línea", alto=80,
+                                 ayuda="La dirección es la que figura en el CCAA o la cámara de comercio. Sirve para la autorización del fabricante y las etiquetas.")
+        with d:
+            acond = _campo_tramite("acond", "Acondicionador(es): «Razón social | Dirección | NIT», uno por línea", alto=80,
+                                   ayuda="Déjalo vacío si el producto no se acondiciona en Colombia.")
+    datos = {"fabricantes": fab, "producto": prod, "referencias": refs, "importadores": imp, "acondicionadores": acond}
+    e = nd.normalizar_esperado(datos)
+    if any((e["fabricantes"], e["producto"], e["referencias"], e["importadores"], e["acondicionadores"])):
+        partes = [f"{len(e['fabricantes'])} fabricante(s)" if e["fabricantes"] else "", f"producto «{e['producto']}»" if e["producto"] else "",
+                  f"{len(e['referencias'])} referencia(s)" if e["referencias"] else "", f"{len(e['importadores'])} importador(es)" if e["importadores"] else "",
+                  f"{len(e['acondicionadores'])} acondicionador(es)" if e["acondicionadores"] else ""]
+        st.caption("Datos del trámite: " + " · ".join(x for x in partes if x))
+    # lo que descartó el CVL revisado: se ofrece fuera del cuadro plegable, para que se vea
+    en_lista = {ncv._alnum(x) for x in e["referencias"]}
+    no_estan = [x for x in (ss.get("mesa_cvl_no_estan") or []) if ncv._alnum(x) in en_lista]
+    if no_estan:
+        q1, q2 = st.columns([5, 2])
+        q1.warning(f"El CVL que revisaste no trae {len(no_estan)} de las referencias de la lista: {nr.listar(no_estan)}. Los demás documentos se revisan contra la lista tal como está.")
+        q2.button(f"✂️ Quitar las {len(no_estan)} que el CVL revisado no trae", key="mesa_tr_quitar", on_click=_quitar_no_estan, use_container_width=True,
+                  help="Solo quita las que el CVL descartó con certeza (no aparecen en su texto); las que no se pudieron comprobar se quedan. Se puede deshacer.")
+    if "mesa_tr_refs_antes" in ss:
+        st.button("↩️ Deshacer el recorte de referencias", key="mesa_tr_deshacer", on_click=_deshacer_quitar)
+    return datos
+
+
+def _esperado_cvl(datos: dict) -> dict | None:
+    """Los datos del trámite como los usa el agente CVL (fabricante, producto y referencias)."""
+    e = nd.normalizar_esperado(datos)
+    cvl = {"fabricante": e["fabricantes"][0] if e["fabricantes"] else "", "fabricantes": e["fabricantes"], "producto": e["producto"], "referencias": e["referencias"]}
+    return cvl if any(cvl.values()) else None
+
+
 def _tab_documentos(ctx: dict):
     agentes = na.agentes_de(na.G_DOCUMENTO, solo_construidos=True)
-    st.markdown("<p style='color:#475569;'>Cada tipo de documento tiene su propio agente, con sus propios criterios. Hoy están listos el del "
-                "<b>CVL (Certificado de Venta Libre)</b>, el de la <b>Cámara de Comercio</b> y el del <b>CCAA</b>; los demás se irán sumando de uno en uno. "
-                "La IA solo <b>lee</b> el documento; si sirve o no lo deciden tus criterios.</p>", unsafe_allow_html=True)
+    st.markdown(f"<p style='color:#475569;'>Cada tipo de documento tiene su propio agente, con sus propios criterios: hoy hay <b>{len(agentes)}</b> listos (elige uno abajo) y los demás "
+                "se irán sumando de uno en uno. La IA solo <b>lee</b> el documento; si sirve o no lo deciden tus criterios.</p>", unsafe_allow_html=True)
+    datos = _datos_tramite()
     clave = st.selectbox("Tipo de documento", [a.clave for a in agentes], format_func=lambda c: na.agente(c).nombre, key="mesa_doc_tipo")
     if clave == "cvl":
-        _revisar_cvl(ctx)
+        _revisar_cvl(ctx, datos)
         return
     try:
         espec = nd.especificacion(clave)
@@ -493,10 +592,10 @@ def _tab_documentos(ctx: dict):
     if espec is None:
         st.info("Este agente todavía no tiene pantalla de revisión.")
         return
-    _revisar_documento(ctx, espec)
+    _revisar_documento(ctx, espec, datos)
 
 
-def _revisar_cvl(ctx: dict):
+def _revisar_cvl(ctx: dict, datos: dict | None = None):
     ss = st.session_state
     usuario = ctx.get("usuario", "")
     if not na.activo(ss, "cvl"):
@@ -509,16 +608,9 @@ def _revisar_cvl(ctx: dict):
     if ia is None:
         st.warning("La lectura con IA no está configurada en esta instalación.")
         return
-    c1, c2 = st.columns([1, 2])
-    fecha = c1.date_input("Fecha de revisión (vigente a esa fecha)", value=ncv.hoy_bogota(), key="mesa_cvl_fecha",
+    fecha = st.date_input("Fecha de revisión (vigente a esa fecha)", value=ncv.hoy_bogota(), key="mesa_cvl_fecha",
                           help="Por defecto es hoy. Cámbiala si quieres saber si el CVL seguirá vigente el día que se radique.")
-    with c2, st.expander("Datos del trámite para comprobar (opcional)"):
-        e1, e2 = st.columns(2)
-        fab = e1.text_input("Fabricante", key="mesa_cvl_fab")
-        prod = e2.text_input("Producto", key="mesa_cvl_prod")
-        refs = st.text_area("Referencias (una por línea)", key="mesa_cvl_refs", height=80)
-    esperado = {"fabricante": fab, "producto": prod, "referencias": [x.strip() for x in refs.splitlines() if x.strip()]}
-    esperado = esperado if any(esperado.values()) else None
+    esperado = _esperado_cvl(datos or {})
 
     archivos = st.file_uploader("CVL (PDF), con su apostille", type=["pdf"], accept_multiple_files=True, key="mesa_cvl_up")
     store = ss.setdefault("mesa_cvl", {})
@@ -548,6 +640,7 @@ def _revisar_cvl(ctx: dict):
         st.rerun()
     if not actuales:
         st.info("Sube uno o varios CVL en PDF (con el apostille dentro del mismo archivo).")
+        _guardar_no_estan([])
         return
     resultados = []
     for h, nombre, _ in actuales:
@@ -557,6 +650,15 @@ def _revisar_cvl(ctx: dict):
         res = ncv.evaluar_lectura(reg["lectura"], fecha, esperado, reg["ediciones"], reg["confirmado"])
         resultados.append((nombre, res))
         _mostrar_resultado(h, nombre, reg, res, fecha, esperado, usuario, ia)
+    cobs = [x for _, r in resultados for x in r.cobertura if x["que"] == "Referencia"]
+    esta = {ncv._alnum(x["buscado"]) for x in cobs if x["estado"] == ncv.OK}
+    no_esta, vistas = [], set()
+    for x in cobs:                                                       # descartadas con certeza por TODOS los CVL revisados (las dudosas no se tocan)
+        k = ncv._alnum(x["buscado"])
+        if x["estado"] == ncv.MAL and k not in esta and k not in vistas:
+            vistas.add(k)
+            no_esta.append(x["buscado"])
+    _guardar_no_estan(no_esta)                                           # el bloque «Datos del trámite» ofrece quitarlas de la lista
     if resultados:
         if len(resultados) > 1:
             st.markdown("##### Resumen")
@@ -594,10 +696,15 @@ def _widget_campo(c: nd.Campo, key: str, valor=None, usar_defecto: bool = True):
         valores = [x for x, _ in c.opciones]
         nombres = dict(c.opciones)
         return st.selectbox(c.etiqueta, valores, index=_indice(valores, v), format_func=lambda x: nombres.get(x, str(x)), key=key, help=ayuda)
+    if c.tipo == "multi":
+        valores = [x for x, _ in c.opciones]
+        nombres = dict(c.opciones)
+        return list(st.multiselect(c.etiqueta, valores, default=[x for x in (v or ()) if x in valores], format_func=lambda x: nombres.get(x, str(x)), key=key, help=ayuda))
     return st.text_input(c.etiqueta, value="" if v is None else str(v), key=key, help=ayuda)         # texto y fecha (la fecha se valida al aplicar)
 
 
-def _revisar_documento(ctx: dict, espec: nd.Espec):
+def _revisar_documento(ctx: dict, espec: nd.Espec, compartido: dict | None = None):
+    """`compartido`: los datos del trámite que se escribieron arriba (los campos «compartidos» del agente salen de ahí y no se piden otra vez)."""
     ss = st.session_state
     usuario = ctx.get("usuario", "")
     clave, ag = espec.clave, na.agente(espec.clave)
@@ -611,20 +718,25 @@ def _revisar_documento(ctx: dict, espec: nd.Espec):
     if ia is None:
         st.warning("La lectura con IA no está configurada en esta instalación.")
         return
-    c1, c2 = st.columns([1, 2])
-    fecha = c1.date_input(espec.fecha_etiqueta, value=nd.hoy_bogota(), key=f"doc_{clave}_fecha", help=espec.fecha_ayuda or None)
-    params, esperado = espec.params_por_defecto(), {}
-    with c2, st.expander("Parámetros y datos del trámite (opcional)"):
-        if espec.params:
-            st.markdown("**Parámetros del agente**")
-            for campo in espec.params:
-                params[campo.clave] = _widget_campo(campo, f"doc_{clave}_p_{campo.clave}")
-        if espec.esperado:
-            st.markdown("**Datos del trámite para comprobar**")
-            cols = st.columns(2)
-            for i, campo in enumerate(espec.esperado):
-                with cols[i % 2]:
-                    esperado[campo.clave] = _widget_campo(campo, f"doc_{clave}_e_{campo.clave}")
+    propios = [c for c in espec.esperado if not (compartido is not None and c.compartido)]
+    if espec.usa_fecha:
+        c1, c2 = st.columns([1, 2])
+        fecha = c1.date_input(espec.fecha_etiqueta, value=nd.hoy_bogota(), key=f"doc_{clave}_fecha", help=espec.fecha_ayuda or None)
+    else:
+        c2, fecha = st.container(), nd.hoy_bogota()
+    params, esperado = espec.params_por_defecto(), dict(compartido or {})
+    if espec.params or propios:
+        with c2, st.expander("Parámetros y datos propios de este agente (opcional)"):
+            if espec.params:
+                st.markdown("**Parámetros del agente**")
+                for campo in espec.params:
+                    params[campo.clave] = _widget_campo(campo, f"doc_{clave}_p_{campo.clave}")
+            if propios:
+                st.markdown("**Datos del trámite que solo usa este agente**")
+                cols = st.columns(2)
+                for i, campo in enumerate(propios):
+                    with cols[i % 2]:
+                        esperado[campo.clave] = _widget_campo(campo, f"doc_{clave}_e_{campo.clave}")
 
     archivos = st.file_uploader(espec.archivo_etiqueta, type=["pdf"], accept_multiple_files=True, key=f"doc_{clave}_up")
     store = ss.setdefault(f"mesa_{clave}", {})
@@ -669,8 +781,25 @@ def _revisar_documento(ctx: dict, espec: nd.Espec):
             st.dataframe(pd.DataFrame([{"Archivo": n, "Veredicto": f"{r.icono} {r.veredicto}",
                                         "Motivo": (" ".join(r.motivos) if r.veredicto == nd.NO_SIRVE else (r.error or " ".join(r.por_confirmar)) if r.veredicto == nd.REVISAR
                                                    else f"Cumple los {r.n_aplican} criterios que aplican.")} for n, r in resultados]), hide_index=True, use_container_width=True)
-        st.download_button("📥 Descargar el informe (Excel)", data=nd.informe_xlsx(espec, resultados), file_name=f"Revision_{espec.slug}_{fecha.isoformat()}.xlsx",
+        conjunto = _resumen_conjunto(espec, resultados, esperado)
+        st.download_button("📥 Descargar el informe (Excel)", data=nd.informe_xlsx(espec, resultados, conjunto), file_name=f"Revision_{espec.slug}_{fecha.isoformat()}.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"doc_{clave}_dl")
+
+
+def _resumen_conjunto(espec: nd.Espec, resultados: list, esperado: dict) -> list:
+    """Lo que cubren, juntos, todos los documentos revisados de este anexo (p. ej. las referencias del trámite que aparecen entre todos). Se muestra y se devuelve."""
+    if not espec.resumen_conjunto or not resultados:
+        return []
+    try:
+        lineas = list(espec.resumen_conjunto(resultados, esperado))
+    except Exception as e:                                           # noqa: BLE001 — el resumen es un extra: si falla, la revisión de cada documento sigue
+        st.caption(f"No pude armar el resumen de todos los documentos juntos ({type(e).__name__}).")
+        return []
+    if lineas:
+        st.markdown("##### Todos los documentos juntos")
+        for est_, txt in lineas:
+            st.markdown(f"{nd.ICONO_ESTADO.get(est_, '•')} {_md(txt)}")
+    return lineas
 
 
 def _mostrar_resultado_doc(espec: nd.Espec, h: str, nombre: str, reg: dict, res: nd.ResultadoDoc, usuario: str):
@@ -700,6 +829,9 @@ def _mostrar_resultado_doc(espec: nd.Espec, h: str, nombre: str, reg: dict, res:
                 if espec.datos_tabla:
                     st.dataframe(pd.DataFrame([{"Dato": a, "Lo que leyó": b, "Comprobación": _marca_ver(res.verificacion.get(k), res.lectura) if k else ""}
                                                for a, b, k in espec.datos_tabla(res)]), hide_index=True, use_container_width=True)
+                if res.cobertura:
+                    st.dataframe(pd.DataFrame([{"Lo que busca el trámite": x["que"], "Valor": x["buscado"], "En el documento": f"{nd.ICONO_ESTADO[x['estado']]} {x['detalle']}"}
+                                               for x in res.cobertura]), hide_index=True, use_container_width=True)
                 if res.lectura:
                     st.caption(f"Páginas: {res.lectura.get('n_paginas', '—')}" + (f" · {_modo_texto(res.lectura)}" if _modo_texto(res.lectura) else ""))
             _form_correccion_doc(espec, h, reg, res)
@@ -736,6 +868,8 @@ def _form_correccion_doc(espec: nd.Espec, h: str, reg: dict, res: nd.ResultadoDo
                         v = int(v) or None
                     elif campo.tipo == "texto":
                         v = (v or "").strip()
+                    elif campo.tipo == "multi":
+                        v = list(v or [])
                     nuevos[campo.clave] = v
                 reg["ediciones"] = {k: v for k, v in nuevos.items() if v != base.get(k) and not (v in ("", None) and base.get(k) in ("", None))}
                 reg["confirmado"] = bool(conf)

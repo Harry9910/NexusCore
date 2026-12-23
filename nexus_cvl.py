@@ -942,8 +942,13 @@ def evaluar_cobertura(c: dict, esperado: Optional[dict], info: Optional[InfoPDF]
     canon = info.todo_canon if info is not None and info.hay_ocr else ""
     incompleto = info is not None and (info.hay_ocr or any(not info.pagina_tiene_texto(i + 1) for i in range(info.n_paginas)))
     con_ocr = info is not None and info.hay_ocr
-    for etiqueta, clave, lista in (("Fabricante", "fabricante", c.get("fabricantes", [])), ("Producto", "producto", c.get("productos", []))):
-        buscado = _s(esperado.get(clave))
+    fabs, vistos = [], set()
+    for f in [esperado.get("fabricante")] + list(esperado.get("fabricantes") or []):           # un fabricante o varios (el trámite puede tener más de uno)
+        if _s(f) and _alnum(_s(f)) not in vistos:
+            vistos.add(_alnum(_s(f)))
+            fabs.append(_s(f))
+    buscados = [("Fabricante", f, c.get("fabricantes", [])) for f in fabs] + [("Producto", _s(esperado.get("producto")), c.get("productos", []))]
+    for etiqueta, buscado, lista in buscados:
         if not buscado:
             continue
         r = _cubre(buscado, lista, alnum, texto_canon=canon)

@@ -170,6 +170,75 @@ REGLAS_CCAA = (
 )
 
 
+# Agentes de documento que viven en su propio módulo: (clave, siglas del formulario que cubre, módulo, nombre, resumen, qué pasa si se apaga).
+# Solo figuran como construidos si su módulo se importa y trae sus reglas; si no, siguen como «planeados» y el resto del programa funciona igual.
+_DOCUMENTOS = (
+    ("aut_fabricante", ("AUT FABRICANTE",), "nexus_aut", "🤝 Autorización del fabricante",
+     "Revisa la carta con que el fabricante autoriza al importador: quién la firma, a quién autoriza y para qué, su vigencia y que cubra el producto y las referencias del trámite.",
+     "Las autorizaciones del fabricante se revisan a mano: el plan las sigue pidiendo, pero no hay revisión automática."),
+    ("descripcion", ("DESCRIPCION DM", "DESCRIPCION EB"), "nexus_desc", "📘 Descripción del dispositivo — catálogo o inserto",
+     "Revisa el catálogo (lo ideal) o el inserto: que sea del fabricante y del producto, que traiga todas las referencias del trámite y los datos que pide el formato.",
+     "El catálogo o el inserto se revisa a mano: el plan lo sigue pidiendo, pero no hay revisión automática."),
+    ("estudios_tecnicos", ("ESTUDIOS TECNICOS",), "nexus_anexos", "🧪 Estudios técnicos — COA y verificación/validación",
+     "Revisa el certificado de análisis (COA, que se pide siempre) y el resumen de verificación y validación del diseño: parámetros con su especificación, resultados, conclusión, fecha y firma.",
+     "El COA y los estudios técnicos se revisan a mano: el plan los sigue pidiendo, pero no hay revisión automática."),
+    ("decl_conformidad", ("DECL CONFORMIDAD",), "nexus_anexos", "📜 Declaración de conformidad",
+     "Revisa la declaración del fabricante: razón social y domicilio, producto, referencias, normas, fecha y firma. No reemplaza el CVL.",
+     "Las declaraciones de conformidad se revisan a mano: el plan las sigue pidiendo, pero no hay revisión automática."),
+    ("met_esterilizacion", ("MET ESTERILIZACION",), "nexus_anexos", "🧫 Método de esterilización",
+     "Revisa el estudio de esterilización (método, norma y resultados; residuos de EO y ECH si es óxido de etileno) o la carta del fabricante si el producto no se vende estéril.",
+     "El método de esterilización se revisa a mano: el plan lo sigue pidiendo, pero no hay revisión automática."),
+    ("met_desecho", ("MET DESECHO",), "nexus_anexos", "♻️ Método de desecho",
+     "Revisa el documento del fabricante (o la sección del inserto) con el método de desecho o disposición final.",
+     "El método de desecho se revisa a mano: el plan lo sigue pidiendo, pero no hay revisión automática."),
+    ("vida_util", ("VIDA UTIL",), "nexus_anexos", "⏳ Vida útil",
+     "Revisa la carta del fabricante que declara la vida útil y el estudio de estabilidad que la sustenta (o la carta que dice que no aplica), y que coincida con la del producto.",
+     "La vida útil se revisa a mano: el plan la sigue pidiendo, pero no hay revisión automática."),
+    ("etiquetas", ("ETIQUETAS INSERTOS",), "nexus_etq", "🏷️ Etiquetas",
+     "Revisa las etiquetas del fabricante, del importador y del acondicionador: datos completos y que coincidan con el trámite. Con unas pocas del fabricante basta; "
+     "una por importador y una por acondicionador.",
+     "Las etiquetas se revisan a mano: el plan las sigue pidiendo, pero no hay revisión automática."),
+    ("info_cientifica", ("INFO CIENTIFICA",), "nexus_anexos", "🔬 Información científica",
+     "Revisa la evaluación biológica (ISO 10993), las pruebas eléctricas y de compatibilidad electromagnética (IEC 60601) o la literatura indexada, según el producto.",
+     "La información científica se revisa a mano: el plan la sigue pidiendo, pero no hay revisión automática."),
+    ("analisis_riesgos", ("ANALISIS RIESGOS",), "nexus_anexos", "⚠️ Análisis de riesgos del fabricante",
+     "Revisa que el análisis de riesgos (ISO 14971) traiga los riesgos de diseño y manufactura con sus causas, severidad, ocurrencia, detectabilidad y mitigación.",
+     "El análisis de riesgos se revisa a mano: el plan lo sigue pidiendo, pero no hay revisión automática."),
+    ("lista_normas", ("LISTA NORMAS",), "nexus_anexos", "📚 Lista de normas",
+     "Revisa que el listado nombre las normas internacionales que cumple el producto.",
+     "La lista de normas se revisa a mano: el plan la sigue pidiendo, pero no hay revisión automática."),
+    ("hist_comercial", ("HIST COMERCIAL",), "nexus_anexos", "🌎 Historial comercial",
+     "Revisa que el fabricante diga en qué países se vende el producto y si ha habido alertas sanitarias, con fecha y firma.",
+     "El historial comercial se revisa a mano: el plan lo sigue pidiendo, pero no hay revisión automática."),
+)
+
+
+def _reglas_modulo(modulo: str, clave: str) -> Tuple[str, ...]:
+    """Las reglas que el propio módulo del agente declara (`REGLAS`, o un diccionario clave -> reglas). Vacío si el módulo no se puede importar."""
+    try:
+        import importlib
+        r = getattr(importlib.import_module(modulo), "REGLAS", None)
+        r = r.get(clave) if isinstance(r, dict) else r
+        return tuple(str(x) for x in (r or ()))
+    except Exception:                                                    # noqa: BLE001 — un módulo roto o sin subir no debe tumbar el panel
+        return ()
+
+
+def _numerales(vistos: Dict[str, dict], siglas: Tuple[str, ...]) -> str:
+    nums: Dict[str, List[int]] = {"DM": [], "EB": []}
+    for sg in siglas:
+        for fam in nums:
+            nums[fam] += vistos.get(sg, {}).get(fam, [])
+    return " · ".join(f"{fam} {_rangos(nums[fam])}" for fam in ("DM", "EB") if nums[fam])
+
+
+def _orden_formulario(vistos: Dict[str, dict], siglas: Tuple[str, ...]) -> int:
+    """Dónde va en el formulario (número del dispositivo médico; si solo está en equipo biomédico, su número + 100): así los agentes salen en el orden del listado."""
+    dm = [n for sg in siglas for n in vistos.get(sg, {}).get("DM", [])]
+    eb = [n for sg in siglas for n in vistos.get(sg, {}).get("EB", [])]
+    return min(dm) if dm else (100 + min(eb) if eb else 999)
+
+
 def _revisores_calidad() -> List[Tuple[str, str, str]]:
     try:
         import nexus_calidad as nq
@@ -201,14 +270,28 @@ def _construir_registro() -> List[Agente]:
                REGLAS_CCAA, ("mesa", "riesgo"),
                "Los CCAA se revisan a mano: el plan los sigue pidiendo, pero no hay revisión automática.", usa_ia=True, numerales="DM 7 · EB 7"),
     ]
-    # documentos que todavía no tienen agente: salen de los anexos del propio formulario
+    # lo que dice el formulario de cada documento (para el numeral y el orden)
     vistos: Dict[str, dict] = {}
     for fam, clave in (("DM", "ANEXOS_DM"), ("EB", "ANEXOS_EB")):
         for a in DATOS[clave]:
             d = vistos.setdefault(a["sigla"], {"titulo": a["titulo"], "DM": [], "EB": []})
             d[fam].append(a["n"])
+    # agentes de documento construidos: los tres primeros están aquí; los demás se agregan si su módulo se importa
+    siglas_de: Dict[str, Tuple[str, ...]] = {"cvl": ("CVL",), "erl": ("ERL",), "ccaa": ("CCAA",)}
+    docs = [a for a in ag if a.grupo == G_DOCUMENTO]
+    ag = [a for a in ag if a.grupo != G_DOCUMENTO]
+    for clave, siglas, modulo, nombre, resumen, si_apaga in _DOCUMENTOS:
+        reglas = _reglas_modulo(modulo, clave)
+        if not reglas:
+            continue
+        docs.append(Agente(clave, nombre, G_DOCUMENTO, resumen, reglas, ("mesa", "riesgo"), si_apaga, usa_ia=True, numerales=_numerales(vistos, siglas)))
+        siglas_de[clave] = siglas
+    docs.sort(key=lambda a: _orden_formulario(vistos, siglas_de[a.clave]))          # en el orden del listado del formulario
+    ag.extend(docs)
+    # documentos que todavía no tienen agente: salen de los anexos del propio formulario
+    cubiertas = {sg for sgs in siglas_de.values() for sg in sgs}
     for sigla, d in vistos.items():
-        if _slug(sigla) in {a.clave for a in ag}:                       # ya tiene su agente construido (CVL, ERL, CCAA…)
+        if sigla in cubiertas:                                          # ya tiene su agente construido
             continue
         num = " · ".join(f"{fam} {_rangos(d[fam])}" for fam in ("DM", "EB") if d[fam])
         ag.append(Agente(_slug(sigla), f"📄 {d['titulo']}", G_DOCUMENTO, "Todavía no existe: se construye cuando definamos sus criterios.", (),

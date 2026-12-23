@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import nexus_cvl as ncv
 import nexus_cruce as ncr
+import nexus_refs as nr
 
 # ---- vocabulario compartido con el agente CVL (así todos los agentes hablan igual) ------------------------
 OK, MAL, REV, NA = ncv.OK, ncv.MAL, ncv.REV, ncv.NA
@@ -59,6 +60,7 @@ class Campo:
     ayuda: str = ""
     minimo: int = 0
     maximo: int = 1000
+    compartido: bool = False                              # dato del trámite que valen para todos los agentes (se escribe una sola vez, arriba de la pantalla)
 
 
 @dataclass
@@ -102,12 +104,25 @@ class Espec:
     fecha_ayuda: str = ""
     archivo_etiqueta: str = "Documento (PDF)"
     reglas_texto: tuple = ()                              # qué de lo que dice la IA se comprueba contra el texto del PDF (nexus_cruce)
+    # varios documentos del mismo anexo se leen juntos (un catálogo y un inserto, las etiquetas del fabricante y las del importador…):
+    # recibe [(nombre, ResultadoDoc)] y los datos del trámite y devuelve [(estado, texto)] con lo que el anexo cubre en conjunto
+    resumen_conjunto: Optional[Callable[[List[Tuple[str, "ResultadoDoc"]], dict], List[Tuple[str, str]]]] = None
+    # documentos largos (catálogos, manuales, informes): tope propio de páginas y de peso, y qué se le manda a la IA (PDF reducido + mensaje);
+    # el texto de TODAS las páginas se sigue revisando en Python (referencias, nombres, citas)
+    max_paginas: Optional[int] = None
+    max_bytes: Optional[int] = None
+    preparar_ia: Optional[Callable[[bytes, "InfoPDF"], Tuple[Optional[bytes], str]]] = None
+    usa_fecha: bool = True                                # False: el documento no depende de la fecha (un catálogo): la pantalla no pide fecha de revisión
 
     def params_por_defecto(self) -> dict:
         return {c.clave: c.defecto for c in self.params}
 
 
-_MODULOS = {"erl": "nexus_erl", "ccaa": "nexus_ccaa"}
+# agente -> módulo donde vive. Un módulo puede traer un solo agente (`ESPEC`) o varios (`ESPECS = {clave: Espec}`: los anexos técnicos).
+_MODULOS = {"erl": "nexus_erl", "ccaa": "nexus_ccaa", "aut_fabricante": "nexus_aut", "descripcion": "nexus_desc", "etiquetas": "nexus_etq",
+            "estudios_tecnicos": "nexus_anexos", "decl_conformidad": "nexus_anexos", "met_esterilizacion": "nexus_anexos", "met_desecho": "nexus_anexos",
+            "vida_util": "nexus_anexos", "info_cientifica": "nexus_anexos", "analisis_riesgos": "nexus_anexos", "lista_normas": "nexus_anexos",
+            "hist_comercial": "nexus_anexos"}
 
 
 def claves_con_especificacion() -> Tuple[str, ...]:
@@ -119,7 +134,12 @@ def especificacion(clave: str) -> Optional[Espec]:
     nombre = _MODULOS.get(clave)
     if not nombre:
         return None
-    return importlib.import_module(nombre).ESPEC
+    mod = importlib.import_module(nombre)
+    varias = getattr(mod, "ESPECS", None)
+    if isinstance(varias, dict):
+        return varias.get(clave)
+    esp = getattr(mod, "ESPEC", None)
+    return esp if esp is not None and esp.clave == clave else None
 
 
 # =============================================================================================
@@ -297,6 +317,69 @@ def palabras_empresa(s: str) -> List[str]:
     return [x for x in toks if x not in _SUFIJOS]
 
 
+def _texto_palabras(info: InfoPDF) -> str:
+    """El texto del PDF en minúscula, sin tildes y con las palabras separadas por un espacio (se calcula una vez por documento)."""
+    t = getattr(info, "_texto_palabras", None)
+    if t is None:
+        t = " " + " ".join(re.sub(r"[^a-z0-9]+", " ", sin_tildes(p).lower()) for p in info.paginas) + " "
+        t = re.sub(r"\s+", " ", t)
+        try:
+            info._texto_palabras = t
+        except Exception:                                  # noqa: BLE001
+            pass
+    return t
+
+
+def pagina_con_palabras(info: Optional[InfoPDF], palabras: List[str]) -> Optional[int]:
+    """Primera página donde aparecen TODAS las palabras (completas) o None."""
+    if info is None or not palabras:
+        return None
+    pats = [re.compile(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])") for w in palabras]
+    for i, p in enumerate(info.paginas, 1):
+        t = " " + re.sub(r"[^a-z0-9]+", " ", sin_tildes(p).lower()) + " "
+        if all(x.search(t) for x in pats):
+            return i
+    return None
+
+
+def empresa_en_pdf(nombre: str, info: Optional[InfoPDF]) -> Optional[bool]:
+    """¿Están en el texto del PDF las palabras que identifican a la empresa (sin «Co., Ltd.», «S.A.S.»…)? True · False · None (sin texto, o el texto
+    es de un OCR que no lo confirma, o hay páginas sin texto donde podría estar)."""
+    toks = [t for t in palabras_empresa(nombre) if len(t) > 1]
+    if not toks or info is None or not info.con_texto:
+        return None
+    t = _texto_palabras(info)
+    if all(re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", t) for w in toks):
+        return True
+    if info.hay_ocr:
+        canon = info.todo_canon
+        if all(w.translate(ncv._CONF) in canon for w in toks):
+            return True
+        return None
+    if any(not info.pagina_tiene_texto(i + 1) for i in range(info.n_paginas)):
+        return None
+    return False
+
+
+def chequear_fabricante(fabricantes: List[str], leido: str, info: Optional[InfoPDF]) -> Tuple[str, str, Optional[int]]:
+    """El documento, ¿es del fabricante del trámite? Devuelve (OK|REV|NA, detalle, página). Nunca da «no cumple»: un nombre distinto puede ser la marca o la casa matriz."""
+    if not fabricantes:
+        return NA, "Escribe el fabricante del trámite (en «Datos del trámite») para comprobar que el documento es suyo.", None
+    if info is None or not info.con_texto:
+        return REV, "El documento no tiene texto que comparar (¿es un escaneo?): comprueba a mano que es de " + "; ".join(fabricantes) + ".", None
+    res = [(f, empresa_en_pdf(f, info)) for f in fabricantes]
+    hallado = next((f for f, r in res if r is True), None)
+    if hallado:
+        p = pagina_con_palabras(info, palabras_empresa(hallado))
+        return OK, f"Aparece el fabricante «{hallado}» en el documento" + (f" (pág. {p})." if p else "."), p
+    if any(r is None for _, r in res):
+        return REV, "No se puede comprobar el nombre del fabricante en el texto (hay páginas escaneadas): míralo a mano. Fabricante del trámite: " + "; ".join(fabricantes) + ".", None
+    if leido:
+        return REV, (f"El documento parece de «{leido}», que no es el fabricante del trámite ({'; '.join(fabricantes)}). Si es la marca o la casa matriz "
+                     "confírmalo; si no, no es un documento de ese fabricante."), None
+    return REV, f"No encontré el nombre del fabricante del trámite ({'; '.join(fabricantes)}) en el documento. Confirma que es de ese fabricante.", None
+
+
 def comparar_empresa(esperado: str, leido: str) -> str:
     """igual · parecido (uno trae palabras de más) · distinto · no_comparable."""
     a, b = set(palabras_empresa(esperado)), set(palabras_empresa(leido))
@@ -307,6 +390,47 @@ def comparar_empresa(esperado: str, leido: str) -> str:
     if a <= b or b <= a:
         return "parecido"
     return "distinto"
+
+
+def entidades(v) -> List[dict]:
+    """Lo que escribe la persona («Razón social | Dirección | NIT», una empresa por línea) o una lista ya armada -> [{nombre, direccion, nit}]."""
+    if isinstance(v, str):
+        v = re.split(r"[\n\r]+", v)
+    out: List[dict] = []
+    for x in v or []:
+        if isinstance(x, dict):
+            d = {"nombre": txt(x.get("nombre")), "direccion": txt(x.get("direccion")), "nit": txt(x.get("nit"))}
+        else:
+            partes = [t.strip() for t in str(x or "").split("|")]
+            d = {"nombre": partes[0] if partes else "", "direccion": partes[1] if len(partes) > 1 else "", "nit": partes[2] if len(partes) > 2 else ""}
+        if d["nombre"] and all(d["nombre"].lower() != o["nombre"].lower() for o in out):
+            out.append(d)
+    return out
+
+
+def lineas(v) -> List[str]:
+    """Texto con un elemento por línea (o «;») o una lista -> lista sin vacíos ni repetidos."""
+    if isinstance(v, str):
+        v = re.split(r"[\n\r;]+", v)
+    out: List[str] = []
+    for x in v or []:
+        t = re.sub(r"\s+", " ", str(x or "")).strip()
+        if t and t.lower() not in [o.lower() for o in out]:
+            out.append(t)
+    return out
+
+
+def normalizar_esperado(esp: Optional[dict]) -> dict:
+    """Los datos del trámite como los usan los agentes: fabricantes y referencias en listas, importadores y acondicionadores como [{nombre, direccion, nit}]."""
+    e = dict(esp or {})
+    e["fabricantes"] = lineas(e.get("fabricantes"))
+    if e.get("fabricante") and not e["fabricantes"]:
+        e["fabricantes"] = lineas(e.get("fabricante"))
+    e["producto"] = str(e.get("producto") or "").strip()
+    e["referencias"] = nr.parsear(e.get("referencias"))
+    e["importadores"] = entidades(e.get("importadores"))
+    e["acondicionadores"] = entidades(e.get("acondicionadores"))
+    return e
 
 
 def comparar_entidad(esp_nombre: str, esp_nit: str, nombre: str, nit: str, ver_nombre: Optional[bool], ver_nit: Optional[bool],
@@ -344,6 +468,124 @@ def comparar_entidad(esp_nombre: str, esp_nit: str, nombre: str, nit: str, ver_n
     return estado, " ".join(d for _, d in partes)
 
 
+_PAL_DIRECCION = {"calle", "cl", "carrera", "cra", "kr", "cr", "av", "avenida", "diagonal", "dg", "transversal", "tv", "no", "numero", "nro", "oficina", "of", "piso", "local",
+                  "bodega", "bg", "torre", "manzana", "mz", "interior", "int", "apartamento", "apto", "ap", "street", "st", "road", "rd", "avenue", "ave", "room", "unit",
+                  "floor", "suite", "ste", "building", "bldg", "district", "city", "and", "the", "of", "y", "de", "la", "el", "bogota", "d", "c", "dc", "colombia", "cundinamarca",
+                  "zona", "franca", "km", "kilometro", "parque", "industrial", "edificio", "ed", "centro", "empresarial", "cc"}
+
+
+def _tokens_direccion(s: str) -> List[str]:
+    t = sin_tildes(s).lower()
+    t = re.sub(r"(\d+)\s*(?:st|nd|rd|th)\b", r"\1", t)                  # 3rd -> 3
+    t = re.sub(r"(\d+)\s*([a-z])\b", r"\1\2", t)                        # «1 G» -> «1g», «27 A» -> «27a»
+    return [x for x in re.findall(r"[a-z0-9]+", t) if x not in _PAL_DIRECCION]
+
+
+def comparar_direccion(a: str, b: str) -> str:
+    """igual · parecida · distinta · no_comparable. Compara los números y letras de la nomenclatura («Calle 1 G 27 A 51» vs «Carrera 26 No. 1G - 31»):
+    «Calle»/«Cra.»/«No.» y la ciudad no cuentan. No dice cuál es la correcta: solo si coinciden."""
+    ta, tb = _tokens_direccion(a), _tokens_direccion(b)
+    na_, nb_ = {x for x in ta if re.search(r"\d", x)}, {x for x in tb if re.search(r"\d", x)}
+    if na_ and nb_:
+        sa, sb = na_, nb_
+    else:
+        sa, sb = set(ta), set(tb)
+    if not sa or not sb:
+        return "no_comparable"
+    j = len(sa & sb) / len(sa | sb)
+    return "igual" if j >= 0.8 else ("parecida" if j >= 0.5 else "distinta")
+
+
+def tiene_forma_societaria(nombre: str) -> bool:
+    toks = re.sub(r"[^a-z0-9]+", " ", re.sub(r"\b([a-z])\.", r"\1", sin_tildes(nombre).lower())).split()
+    return any(t in _SUFIJOS for t in toks if t not in ("co", "the", "de", "y")) or any(a == "co" and b in ("ltd", "limited", "inc") for a, b in zip(toks, toks[1:]))
+
+
+def falta_forma_societaria(esperado: str, leido: str) -> bool:
+    """El nombre del trámite lleva la forma societaria («S.A.S.», «Ltda.»…) y el del documento no («ACME COLOMBIA» en vez de «ACME COLOMBIA S.A.S.»)."""
+    return bool(esperado and leido) and comparar_empresa(esperado, leido) in ("igual", "parecido") and tiene_forma_societaria(esperado) and not tiene_forma_societaria(leido)
+
+
+# =============================================================================================
+#  Documentos largos: qué páginas se le mandan a la IA
+# =============================================================================================
+_PAG_MSG = re.compile(r"=== PÁGINA (\d+) ===")
+
+
+def _paginas_en_mensaje(mensaje: str) -> List[int]:
+    return [int(x) for x in _PAG_MSG.findall(mensaje or "")]
+
+
+def extracto_ia(pdf_bytes: bytes, info: InfoPDF, patron: str, primeras: int = 5, ultimas: int = 0, max_paginas: int = 36,
+                max_bytes: int = 14 * 1048576) -> Tuple[Optional[bytes], str]:
+    """Un PDF largo (catálogo, manual, informe) no cabe entero en la IA: se le manda un PDF con las primeras páginas (portada, índice), las últimas
+    (firmas) y las que hablan de lo que se busca (`patron`, texto sin tildes y en minúscula). Los números de página del mensaje son los del documento
+    ORIGINAL. Si el documento cabe, va completo. Devuelve (PDF para la IA, mensaje); el PDF es None si ni las primeras páginas caben (se lee solo el texto)."""
+    n = info.n_paginas
+    if n <= max_paginas and len(pdf_bytes) <= max_bytes:
+        return pdf_bytes, construir_mensaje(info)
+    pat = re.compile(patron, re.I)
+    puntaje: Dict[int, int] = {}
+    for i, t in enumerate(info.paginas, 1):
+        if t:
+            claves = {m.group(0) for m in pat.finditer(sin_tildes(t).lower())}
+            if claves:
+                puntaje[i] = len(claves)
+    base = sorted(set(range(1, min(primeras, n) + 1)) | set(range(max(n - ultimas + 1, 1), n + 1)))
+    extras = sorted((i for i in puntaje if i not in base), key=lambda i: (-puntaje[i], i))
+    if not info.con_texto_propio:                          # escaneado: sin texto no hay con qué escoger, se reparten páginas a lo largo del documento
+        paso = max(1, n // max(1, max_paginas - len(base)))
+        extras = [i for i in range(1, n + 1, paso) if i not in base]
+    try:
+        from pypdf import PdfReader, PdfWriter
+        lector = PdfReader(io.BytesIO(pdf_bytes))
+        if lector.is_encrypted:
+            lector.decrypt("")
+    except Exception:                                      # noqa: BLE001
+        return None, _mensaje_reducido(info, base + extras[: max(0, max_paginas - len(base))], n, solo_texto=True)
+
+    def armar(paginas: List[int]) -> bytes:
+        w = PdfWriter()
+        for i in paginas:
+            w.add_page(lector.pages[i - 1])
+        b = io.BytesIO()
+        w.write(b)
+        return b.getvalue()
+
+    cupo = max(0, max_paginas - len(base))
+    while True:
+        elegidas = sorted(set(base) | set(extras[:cupo]))
+        try:
+            salida = armar(elegidas)
+        except Exception:                                  # noqa: BLE001
+            return None, _mensaje_reducido(info, elegidas, n, solo_texto=True)
+        if len(salida) <= max_bytes:
+            return salida, _mensaje_reducido(info, elegidas, n)
+        if cupo == 0:                                      # ni las primeras páginas caben: solo el texto
+            return None, _mensaje_reducido(info, elegidas, n, solo_texto=True)
+        cupo = cupo // 2
+
+
+def _mensaje_reducido(info: InfoPDF, elegidas: List[int], n_total: int, solo_texto: bool = False) -> str:
+    partes, total = [], 0
+    for i in elegidas:
+        t = (info.paginas[i - 1] if i - 1 < len(info.paginas) else "").strip()
+        if not t or info.es_ocr(i):
+            partes.append(f"=== PÁGINA {i} === (sin texto" + ("" if solo_texto else ": léela como imagen") + ")")
+            continue
+        if total + len(t) > ncv.MAX_CHARS_TEXTO:
+            t = t[: max(0, ncv.MAX_CHARS_TEXTO - total)]
+        total += len(t)
+        partes.append(f"=== PÁGINA {i} ===\n{t}")
+    cab = (f"El documento original tiene {n_total} páginas y es muy largo para mandarlo entero: se te manda solo una selección de {len(elegidas)} páginas "
+           f"(las primeras, las últimas y las que hablan de lo que se busca): {', '.join(str(i) for i in elegidas)}. En el JSON usa SIEMPRE el número de página "
+           "del documento original (el que sale en «=== PÁGINA n ===»), no la posición dentro del PDF adjunto. Un dato que no veas en estas páginas déjalo en null: "
+           "no significa que el documento no lo tenga.\n")
+    cab += ("Lee el PDF adjunto y devuelve el JSON. Abajo va el texto de cada una de esas páginas (puede venir desordenado); la fuente principal es el PDF adjunto.\n\n"
+            if not solo_texto else "Devuelve el JSON. No se adjunta el PDF (pesa demasiado): lee solo el texto de las páginas de abajo.\n\n")
+    return cab + "\n\n".join(partes)
+
+
 # =============================================================================================
 #  Lectura: PDF + IA -> datos con citas comprobadas
 # =============================================================================================
@@ -363,7 +605,8 @@ def leer(espec: Espec, pdf_bytes: bytes, ia: Callable[[str, str, Optional[bytes]
     if not pdf_bytes:
         lec.error = "El archivo está vacío."
         return lec
-    if len(pdf_bytes) > MAX_BYTES_PDF:
+    tope_bytes, tope_pags = espec.max_bytes or MAX_BYTES_PDF, espec.max_paginas or MAX_PAGINAS
+    if len(pdf_bytes) > tope_bytes:
         lec.error = f"El PDF pesa {len(pdf_bytes) / 1048576:.0f} MB: es demasiado para leerlo. Sube solo las páginas que hacen falta."
         return lec
     info = leer_pdf(pdf_bytes)
@@ -375,14 +618,21 @@ def leer(espec: Espec, pdf_bytes: bytes, ia: Callable[[str, str, Optional[bytes]
     if info.n_paginas == 0:
         lec.error = "El PDF no tiene páginas."
         return lec
-    if info.n_paginas > MAX_PAGINAS:
+    if info.n_paginas > tope_pags:
         lec.error = f"El PDF tiene {info.n_paginas} páginas: es demasiado para leerlo. Sube solo las páginas que hacen falta."
         return lec
     ocr = ncv.lanzar_ocr(pdf_bytes, info)                 # las páginas que son imagen se pasan por OCR mientras la IA lee
+    pdf_ia, mensaje = pdf_bytes, construir_mensaje(info)
+    if espec.preparar_ia is not None:                      # documento largo: a la IA solo le llegan las páginas que importan
+        try:
+            pdf_ia, mensaje = espec.preparar_ia(pdf_bytes, info)
+            lec.lectura["paginas_a_ia"] = _paginas_en_mensaje(mensaje)
+        except Exception:                                  # noqa: BLE001 — si no se pudo reducir, se manda completo
+            pdf_ia, mensaje = pdf_bytes, construir_mensaje(info)
     crudo, ultimo = None, ""
     for _ in (1, 2):
         try:
-            texto = ia(espec.prompt, construir_mensaje(info), pdf_bytes)
+            texto = ia(espec.prompt, mensaje, pdf_ia)
         except Exception as e:                                       # noqa: BLE001 — la IA puede fallar de mil maneras: se informa, no se supone
             lec.error = f"No se pudo leer con la IA: {str(e)[:300]}"
             return lec
@@ -395,11 +645,14 @@ def leer(espec: Espec, pdf_bytes: bytes, ia: Callable[[str, str, Optional[bytes]
         lec.error = f"{ultimo} Vuelve a intentarlo."
         return lec
     ncv.completar_ocr(info, ocr)
+    a_ia = lec.lectura.get("paginas_a_ia")
     lec.lectura = ncv.datos_lectura(info)
+    if a_ia:
+        lec.lectura["paginas_a_ia"] = a_ia
     lec.campos = espec.normalizar(crudo)
     lec.discrepancias = ncr.revisar_texto(lec.campos, info, espec.reglas_texto)
     lec.campos, lec.discrepancias, nota = ncr.escalar(lec.campos, lec.discrepancias, info, espec.reglas_texto, espec.normalizar, extraer_json, ia_fuerte,
-                                                      espec.prompt, construir_mensaje(info), pdf_bytes)
+                                                      espec.prompt, mensaje, pdf_ia)
     lec.lectura.update(nota)
     lec.verificacion = verificar_grupos(lec.campos, info, espec.grupos_cita)
     lec.verificacion.update(espec.enriquecer(lec.campos, info) or {})
@@ -421,6 +674,7 @@ def evaluar_lectura(espec: Espec, lec: Lectura, hoy: Optional[datetime.date] = N
         return _error(lec.error, espec.clave, lec.hash_pdf, lec.info)
     campos, ver = dict(lec.campos), dict(lec.verificacion)
     corregido = False
+    campos["_editados"] = sorted(k for k in (ediciones or {}) if k in espec.editables)      # qué dato corrigió la persona (los agentes lo usan para no pisarlo)
     for k, v in (ediciones or {}).items():
         if k in espec.editables:
             if campos.get(k) != v:
@@ -477,8 +731,9 @@ def a_dict(res: ResultadoDoc) -> dict:
 # =============================================================================================
 #  Informe en Excel
 # =============================================================================================
-def informe_xlsx(espec: Espec, resultados: List[Tuple[str, ResultadoDoc]]) -> bytes:
-    """Excel con el veredicto de cada documento, sus criterios y los datos que se leyeron."""
+def informe_xlsx(espec: Espec, resultados: List[Tuple[str, ResultadoDoc]], conjunto: Optional[List[Tuple[str, str]]] = None) -> bytes:
+    """Excel con el veredicto de cada documento, sus criterios y los datos que se leyeron; si hay referencias del trámite, una hoja con dónde aparece cada una;
+    y, si se da `conjunto`, lo que cubren todos los documentos juntos."""
     import xlsxwriter
     bio = io.BytesIO()
     wb = xlsxwriter.Workbook(bio, {"in_memory": True})
@@ -498,7 +753,7 @@ def informe_xlsx(espec: Espec, resultados: List[Tuple[str, ResultadoDoc]]) -> by
             ws.set_column(j, j, w)
         ws.freeze_panes(1, 0)
 
-    resumen, criterios, datos = [], [], []
+    resumen, criterios, datos, refs = [], [], [], []
     for nombre, r in resultados:
         if r.veredicto == NO_SIRVE:
             texto = " ".join(r.motivos)
@@ -514,8 +769,14 @@ def informe_xlsx(espec: Espec, resultados: List[Tuple[str, ResultadoDoc]]) -> by
         for k, etq in espec.etiquetas:
             if r.campos:
                 datos.append([nombre, etq, valor_legible(r.campos.get(k))])
+        for x in (getattr(r, "cobertura", None) or []):
+            refs.append([nombre, x.get("que", ""), x.get("buscado", ""), x.get("estado", ""), x.get("detalle", ""), x.get("pagina") or ""])
     hoja("Resumen", ["Archivo", "Veredicto", "Motivo", "Fecha de referencia"], resumen, [42, 14, 100, 18], col_estado=1)
+    if conjunto:
+        hoja("Todos juntos", ["Resultado", "Detalle"], [[e, t] for e, t in conjunto], [12, 140], col_estado=0)
     hoja("Criterios", ["Archivo", "N°", "Criterio", "Resultado", "Detalle", "Pág."], criterios, [42, 5, 48, 12, 100, 6], col_estado=3)
+    if refs:
+        hoja("Referencias", ["Archivo", "Qué se busca", "Valor", "Resultado", "Detalle", "Pág."], refs, [42, 14, 30, 12, 80, 6], col_estado=3)
     hoja("Datos leídos", ["Archivo", "Dato", "Valor"], datos, [42, 40, 80])
     wb.close()
     return bio.getvalue()
