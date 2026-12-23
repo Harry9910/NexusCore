@@ -4265,7 +4265,8 @@ def _obtener_api_key_gemini():
             return None
 
 
-def _llamar_gemini_api(system_prompt, mensajes, modelo=MODELO_IA_CALIDAD, max_tokens=900, pdf_bytes=None, timeout=45, temperatura=0.0):
+def _llamar_gemini_api(system_prompt, mensajes, modelo=MODELO_IA_CALIDAD, max_tokens=900, pdf_bytes=None, timeout=45, temperatura=0.0,
+                      json_mode=False, thinking_budget=0, esperar_cupo=True):
     """Llama a la API de Gemini. Reintenta automáticamente ante:
     - Errores de red/timeout (problemas de conexión transitorios)
     - 503 (modelo saturado) y 429 (límite de tasa)
@@ -4300,14 +4301,19 @@ def _llamar_gemini_api(system_prompt, mensajes, modelo=MODELO_IA_CALIDAD, max_to
             "inline_data": {"mime_type": "application/pdf", "data": b64_pdf}
         })
 
+    config_gen = {
+        "maxOutputTokens": max_tokens,
+        "temperature": temperatura,  # 0 = determinista: el mismo documento da la misma lectura
+    }
+    if not str(modelo).startswith("gemini-3"):
+        # Gemini 2.5: se puede fijar cuánto «piensa» (0 = nada). Los Gemini 3 piensan por defecto y usan otro parámetro: ahí no se manda nada.
+        config_gen["thinkingConfig"] = {"thinkingBudget": thinking_budget}
+    if json_mode:
+        config_gen["responseMimeType"] = "application/json"  # la respuesta viene siempre como JSON válido: menos reintentos (y menos usos)
     cuerpo = {
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": contenidos,
-        "generationConfig": {
-            "maxOutputTokens": max_tokens,
-            "temperature": temperatura,  # 0 = determinista: el mismo documento da la misma lectura
-            "thinkingConfig": {"thinkingBudget": 0},
-        },
+        "generationConfig": config_gen,
     }
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
     headers = {"x-goog-api-key": api_key, "content-type": "application/json"}
@@ -4327,7 +4333,7 @@ def _llamar_gemini_api(system_prompt, mensajes, modelo=MODELO_IA_CALIDAD, max_to
 
         if respuesta.status_code == 200:
             break
-        if respuesta.status_code == 429 and intento < intentos - 1:
+        if respuesta.status_code == 429 and intento < intentos - 1 and esperar_cupo:
             # El error 429 de Gemini normalmente trae un 'retryDelay' exacto
             # (ej. 'Please retry in 34.79s' o un campo estructurado
             # RetryInfo) -- se usa ESE tiempo en vez de una espera fija corta,
@@ -4350,6 +4356,13 @@ def _llamar_gemini_api(system_prompt, mensajes, modelo=MODELO_IA_CALIDAD, max_to
             continue
         if respuesta.status_code == 503 and intento < intentos - 1:
             time.sleep(3 * (intento + 1))
+            continue
+        if respuesta.status_code == 400 and (json_mode or thinking_budget) and intento < intentos - 1:
+            # este modelo no aceptó el JSON garantizado o el «pensar»: se repite una vez como antes (sin ellos)
+            json_mode, thinking_budget = False, 0
+            config_gen.pop("responseMimeType", None)
+            if "thinkingConfig" in config_gen:
+                config_gen["thinkingConfig"] = {"thinkingBudget": 0}
             continue
         break
 
@@ -4389,20 +4402,63 @@ def _llamar_gemini_api(system_prompt, mensajes, modelo=MODELO_IA_CALIDAD, max_to
         raise RuntimeError("Gemini bloqueó esta respuesta por su filtro de seguridad.")
     if not texto and finish_reason == "MAX_TOKENS":
         raise RuntimeError("La respuesta quedó incompleta por límite de tokens. Intenta de nuevo.")
+    if json_mode and finish_reason == "MAX_TOKENS":
+        # un JSON cortado a la mitad no sirve: se avisa para que se pruebe con el siguiente modelo en vez de entregar una lectura incompleta
+        raise RuntimeError("La respuesta en JSON quedó incompleta por límite de tokens.")
 
     return texto
 
 
+# Modelos de Gemini para leer documentos. Cada modelo tiene su PROPIO cupo: si el primero se queda sin cupo (429) o ya no está disponible (404), se pasa al
+# siguiente sin esperar y el trabajo no se detiene. Se pueden cambiar en los Secrets:  [gemini]  modelos = "gemini-2.5-flash, gemini-3.6-flash"
+#                                                                                        modelo_fuerte = "gemini-3.8-flash"
+MODELOS_LECTURA_DEFECTO = (MODELO_IA_CALIDAD, "gemini-3.6-flash", "gemini-3.5-flash-lite")
+MODELO_FUERTE_DEFECTO = "gemini-3.8-flash"
+
+
+def _secreto_gemini(clave):
+    try:
+        v = st.secrets["gemini"][clave]
+        return str(v).strip() if v else ""
+    except Exception:
+        return ""
+
+
+def _modelos_lectura():
+    texto = _secreto_gemini("modelos")
+    lista = [m.strip() for m in texto.replace(";", ",").split(",") if m.strip()] if texto else []
+    return tuple(lista) or MODELOS_LECTURA_DEFECTO
+
+
+def _ia_con_modelos(modelos, system_prompt, mensaje, pdf_bytes):
+    """Lee el PDF con el primer modelo de la lista que responda. Un error de cupo (429) o de modelo no disponible pasa al siguiente SIN esperar;
+    solo el último intento espera el cupo, como siempre. Si todos fallan, se cuenta qué pasó con cada uno."""
+    errores = []
+    for i, modelo in enumerate(modelos):
+        ultimo = i == len(modelos) - 1
+        try:
+            return _llamar_gemini_api(system_prompt=system_prompt, mensajes=[{"role": "user", "content": mensaje}], modelo=modelo, max_tokens=16384,
+                                      pdf_bytes=pdf_bytes, timeout=120, json_mode=True, thinking_budget=2048, esperar_cupo=ultimo)
+        except Exception as e:  # noqa: BLE001 — cualquier falla de ese modelo: se anota y se prueba el siguiente
+            errores.append(f"{modelo}: {str(e)[:160]}")
+    raise RuntimeError("Ningún modelo de Gemini pudo leer el documento. " + " | ".join(errores))
+
+
 def _ia_leer_documento(system_prompt, mensaje, pdf_bytes):
     """Lectura de un PDF con Gemini para los agentes de documento (la IA solo lee y cita; las reglas las aplica Python)."""
-    return _llamar_gemini_api(system_prompt=system_prompt, mensajes=[{"role": "user", "content": mensaje}],
-                              max_tokens=3000, pdf_bytes=pdf_bytes, timeout=90)
+    return _ia_con_modelos(_modelos_lectura(), system_prompt, mensaje, pdf_bytes)
+
+
+def _ia_leer_documento_fuerte(system_prompt, mensaje, pdf_bytes):
+    """La consulta extra con un modelo más fuerte: solo se usa cuando lo leído no cuadra con el texto del PDF."""
+    return _ia_con_modelos((_secreto_gemini("modelo_fuerte") or MODELO_FUERTE_DEFECTO,), system_prompt, mensaje, pdf_bytes)
 
 
 def _contexto_mesa():
     """Lo que necesitan las pantallas de la Mesa de trámite y del panel de agentes (nexus_mesa_ui.py) de esta app."""
-    return {"usuario": st.session_state.get("usuario_activo_real", ""), "ia_leer": _ia_leer_documento,
-            "obtener_o_crear_hoja": _obtener_o_crear_hoja}
+    usuario = st.session_state.get("usuario_activo_real", "")
+    return {"usuario": usuario, "ia_leer": _ia_leer_documento, "ia_leer_fuerte": _ia_leer_documento_fuerte,
+            "es_admin": usuario.strip().lower() == ADMIN_USER.lower(), "obtener_o_crear_hoja": _obtener_o_crear_hoja}
 
 
 def _obtener_o_crear_hoja(nombre_hoja, encabezados):
@@ -5379,6 +5435,7 @@ else:
         nav_items = [
             ("🏠 Menú Principal",       "Inicio"),
             ("🗂️ Mesa de trámite",      "MesaTramite"),
+            ("🤖 Equipo de agentes",    "Agentes"),
             ("📗 Estándar Semántico",   "EstandarSemantico"),
             ("✅ Registros Sanitarios", "ValidacionRS"),
             ("🔢 Codificación",          "Codificacion"),
@@ -5403,10 +5460,6 @@ else:
             )
             if st.button("👥 Panel de Administración", key="nav_Admin", use_container_width=True):
                 st.session_state["seccion_activa"] = "Admin"
-                st.rerun()
-            st.markdown("<div style='margin-top:8px'></div>", unsafe_allow_html=True)
-            if st.button("🤖 Panel de agentes", key="nav_AdminAgentes", use_container_width=True):
-                st.session_state["seccion_activa"] = "AdminAgentes"
                 st.rerun()
 
         st.markdown("<br><br>", unsafe_allow_html=True)
@@ -5448,7 +5501,7 @@ else:
         st.markdown('</div>', unsafe_allow_html=True)
 
     # Si la sesión quedó en una pantalla que ya no existe (p. ej. «DocumentacionPostVenta» de la versión anterior), se vuelve al menú.
-    if st.session_state["seccion_activa"] not in ({sec for _, sec in nav_items} | {"Perfil", "Admin", "AdminAgentes"}):
+    if st.session_state["seccion_activa"] not in ({sec for _, sec in nav_items} | {"Perfil", "Admin"}):
         st.session_state["seccion_activa"] = "Inicio"
 
     # ==========================================================
@@ -5517,6 +5570,14 @@ else:
         st.markdown("<p style='color:#475569;margin-bottom:20px;'>Seleccione una de las siguientes opciones:</p>", unsafe_allow_html=True)
 
         st.markdown("""
+            <div class="card-azul" style="border-left-color:#0ea5e9;">
+                <h4>🤖 Equipo de agentes</h4>
+                <p>Conoce a los agentes que revisan por ti (mesa, riesgo, documentos y revisores del Estándar Semántico), qué mira cada uno y cómo le ha ido.</p>
+            </div>""", unsafe_allow_html=True)
+        if st.button("🤖 Conocer al equipo de agentes", key="btn_agentes", use_container_width=True):
+            st.session_state["seccion_activa"] = "Agentes"; st.rerun()
+
+        st.markdown("""
             <div class="card-azul" style="border-left-color:#7c3aed;">
                 <h4>🗂️ Mesa de trámite</h4>
                 <p>Elige el trámite y te dice qué hojas del FM007 se usan, qué documentos reunir (con sus condiciones) y la tarifa; recorta el formulario y revisa documentos, como el CVL, con agentes.</p>
@@ -5564,14 +5625,6 @@ else:
                 </div>""", unsafe_allow_html=True)
             if st.button("👥 Ir al Panel de Administración", key="btn_admin", use_container_width=True):
                 st.session_state["seccion_activa"] = "Admin"; st.rerun()
-
-            st.markdown("""
-                <div class="card-roja">
-                    <h4>🤖 5. Panel de agentes</h4>
-                    <p>Cómo trabaja cada agente (mesa, riesgo, documentos y revisores del Estándar Semántico): enciéndelos o apágalos y mira cómo les ha ido.</p>
-                </div>""", unsafe_allow_html=True)
-            if st.button("🤖 Ir al Panel de agentes", key="btn_admin_agentes", use_container_width=True):
-                st.session_state["seccion_activa"] = "AdminAgentes"; st.rerun()
 
     # ==========================================================
     # VISTA 2: ESTÁNDAR SEMÁNTICO
@@ -8026,22 +8079,22 @@ else:
             from nexus_mesa_ui import render_mesa_tramite as _render_mesa
             _render_mesa(_contexto_mesa())
         except ImportError as _e_mesa:
-            st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_fm007_datos.py, nexus_tramite.py, nexus_cvl.py, "
-                     f"nexus_agentes.py y nexus_mesa_ui.py. Detalle: {_e_mesa}")
+            st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_fm007_datos.py, nexus_tramite.py, nexus_cvl.py, nexus_ocr.py, nexus_cruce.py, "
+                     "nexus_doc.py, nexus_erl.py, nexus_ccaa.py, nexus_agentes.py, nexus_rostros.py y nexus_mesa_ui.py. "
+                     f"Detalle: {_e_mesa}")
 
     # ==========================================================
-    # VISTA 3C: PANEL DE AGENTES (solo administrador)
+    # VISTA 3C: EQUIPO DE AGENTES (lo ven todos los usuarios; los interruptores solo los mueve el administrador)
     # ==========================================================
-    elif st.session_state["seccion_activa"] == "AdminAgentes":
-        if not es_admin:
-            st.error("🔒 Acceso denegado."); st.stop()
-        st.markdown("<h3 style='color:#991b1b;margin-bottom:4px;'>🤖 Panel de agentes</h3>", unsafe_allow_html=True)
+    elif st.session_state["seccion_activa"] == "Agentes":
+        st.markdown("<h3 style='color:#0b1d3a;margin-bottom:4px;'>🤖 Equipo de agentes</h3>", unsafe_allow_html=True)
         try:
             from nexus_mesa_ui import render_panel_agentes as _render_panel_agentes
             _render_panel_agentes(_contexto_mesa())
         except ImportError as _e_ag:
-            st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_fm007_datos.py, nexus_tramite.py, nexus_cvl.py, "
-                     f"nexus_agentes.py y nexus_mesa_ui.py. Detalle: {_e_ag}")
+            st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_fm007_datos.py, nexus_tramite.py, nexus_cvl.py, nexus_ocr.py, nexus_cruce.py, "
+                     "nexus_doc.py, nexus_erl.py, nexus_ccaa.py, nexus_agentes.py, nexus_rostros.py y nexus_mesa_ui.py. "
+                     f"Detalle: {_e_ag}")
 
     # ==========================================================
     # VISTA 4: PANEL ADMIN

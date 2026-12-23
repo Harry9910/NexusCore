@@ -2,13 +2,17 @@
 """
 nexus_mesa_ui.py — Pantallas de NexusCore para la Mesa de trámite y el panel de agentes (Streamlit).
 
-    render_mesa_tramite(ctx)    «🗂️ Mesa de trámite»: plan del trámite, FM007 recortado y revisión de documentos (agente CVL)
-    render_panel_agentes(ctx)   «🤖 Panel de agentes» (solo administrador): quién es cada agente, interruptores y cómo les ha ido
+    render_mesa_tramite(ctx)    «🗂️ Mesa de trámite»: plan del trámite, FM007 recortado y revisión de documentos (agentes CVL, Cámara de Comercio y CCAA)
+    render_panel_agentes(ctx)   «🤖 Equipo de agentes» (lo ven todos los usuarios; solo el administrador enciende o apaga): quién es cada agente, su cara y cómo les ha ido
 
 `ctx` (lo entrega app.py; así este archivo no depende de nada de la app):
     usuario                  nombre de quien trabaja (para el historial)
     ia_leer                  función (system_prompt, mensaje, pdf_bytes) -> texto, que lee un PDF con la IA (Gemini)
+    ia_leer_fuerte           (opcional) lo mismo con un modelo más fuerte: solo se usa cuando lo que leyó la IA no cuadra con el texto del PDF
+    es_admin                 True si quien trabaja es el administrador (único que puede encender o apagar agentes)
     obtener_o_crear_hoja     función (nombre, encabezados) -> hoja de Google (para guardar interruptores e historial)
+
+Las caras (nexus_rostros.py) son opcionales: si ese archivo no está, la pantalla funciona igual, sin dibujos.
 """
 from __future__ import annotations
 
@@ -27,6 +31,7 @@ import streamlit as st
 
 import nexus_agentes as na
 import nexus_cvl as ncv
+import nexus_doc as nd
 import nexus_tramite as nt
 
 CSS = """<style>
@@ -47,6 +52,19 @@ CSS = """<style>
 .mt-org .nodo small{display:block;color:#475569;font-size:12px}
 .mt-org .flecha{color:#94a3b8;font-size:18px;line-height:14px}
 .mt-org .fila{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+.mt-org .nodo.cara{display:flex;align-items:center;gap:10px;text-align:left;min-width:0}
+.mt-org .nodo.cara .ntxt{display:block}
+.ag-rostro{border-radius:50%;box-shadow:0 2px 8px rgba(15,23,42,.20);background:#fff;vertical-align:middle;flex:0 0 auto}
+.ag-fila{display:flex;align-items:center;gap:14px;margin:2px 0 8px 0}.ag-fila p{margin:0;color:#475569}
+.ag-chips{display:flex;flex-wrap:wrap;gap:8px 14px;margin:2px 0 10px 0}
+.ag-chip{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:#334155;background:#f8fafc;border:1px solid #e2e8f0;border-radius:999px;padding:2px 12px 2px 3px}
+.ag-chip.off{color:#94a3b8;background:#f1f5f9}
+.ag-leyendo{display:flex;align-items:center;gap:14px;border:1px solid #bae6fd;background:#f0f9ff;border-radius:12px;padding:10px 14px;margin:6px 0}
+.ag-leyendo .tx{font-size:14px;color:#0c4a6e}.ag-leyendo .tx small{display:block;color:#475569;font-size:12px}
+.ag-leyendo .pun::after{content:"";animation:ag-puntos 1.4s steps(1,end) infinite}
+@keyframes ag-puntos{0%{content:""}25%{content:"."}50%{content:".."}75%,100%{content:"..."}}
+.ag-cab{display:flex;align-items:center;gap:12px}.ag-cab b{font-size:16px}
+@media (prefers-reduced-motion:reduce){.ag-leyendo .pun::after{animation:none;content:"…"}}
 </style>"""
 
 
@@ -60,6 +78,81 @@ def _caja():
         return st.container(border=True)
     except TypeError:                                  # versiones viejas de Streamlit
         return st.container()
+
+
+def _rostros():
+    """El módulo de las caras, o None si no está (las caras son un adorno: nada depende de ellas)."""
+    try:
+        import nexus_rostros
+        return nexus_rostros
+    except Exception:                                  # noqa: BLE001
+        return None
+
+
+def _cara(clave: str, estado: str = "reposo", px: int = 56) -> str:
+    """<img> con la cara del agente en ese estado («» si no hay módulo de caras o el agente no existe)."""
+    nr = _rostros()
+    if nr is None:
+        return ""
+    try:
+        a = na.agente(clave)
+        return nr.rostro_img(clave, estado, px, a.grupo)
+    except Exception:                                  # noqa: BLE001
+        return ""
+
+
+def _quien(clave: str) -> str:
+    """Cómo se llama el personaje del agente («Vera»), o «» si no hay caras."""
+    nr = _rostros()
+    if nr is None:
+        return ""
+    try:
+        return nr.persona(clave, na.agente(clave).grupo).nombre
+    except Exception:                                  # noqa: BLE001
+        return ""
+
+
+def _nombre_limpio(nombre: str) -> str:
+    """El nombre del agente sin el emoji del principio (con cara, el emoji sobra)."""
+    return re.sub(r"^[^\w]+", "", str(nombre or "")).strip()
+
+
+def _estado_cara(veredicto: str) -> str:
+    nr = _rostros()
+    return nr.estado_de_veredicto(veredicto) if nr is not None else "reposo"
+
+
+def _html_leyendo(clave: str, archivo: str, i: int, n: int) -> str:
+    """El aviso «Vera está leyendo…» con su cara en modo lectura (se muestra mientras la IA lee)."""
+    quien = _quien(clave) or "El agente"
+    return (f'<div class="ag-leyendo">{_cara(clave, "leyendo", 64)}<div class="tx"><b>{_esc(quien)}</b> está leyendo <i>{_esc(archivo)}</i><span class="pun"></span>'
+            f'<small>Documento {i + 1} de {n}. Si el PDF es un escaneo, también lo pasa por OCR; lo que no cuadra lo vuelve a mirar antes de opinar.</small></div></div>')
+
+
+def _notas_lectura(lec: dict) -> list:
+    """Frases cortas sobre cómo se leyó el PDF (escaneo/OCR) y si hubo segunda lectura con el modelo más fuerte."""
+    notas = []
+    modo, ocr, det = lec.get("modo"), lec.get("ocr") or "", lec.get("ocr_detalle") or ""
+    if modo == "solo imagen (escaneado)":
+        notas.append("El PDF es una imagen y no se pudo leer su texto: la IA lo leyó visualmente y no se pudo comprobar nada literal. Confirma lo importante mirando el documento."
+                     + (f" ({det})" if ocr in ("no_disponible", "fallo") and det else ""))
+    elif modo == "escaneado + OCR":
+        notas.append(f"📷 El PDF es un escaneo: se leyó su texto con OCR ({lec.get('paginas_ocr') or '—'} pág.) y lo que citó la IA se comprobó contra ese texto. "
+                     "El OCR puede equivocarse, por eso solo sirve para confirmar: nunca para decir «no sirve».")
+    elif modo == "texto + OCR":
+        notas.append(f"El PDF mezcla páginas con texto y páginas escaneadas; las {lec.get('paginas_ocr') or ''} escaneadas se leyeron con OCR (puede equivocarse: solo confirma).")
+    if ocr == "parcial" and det:
+        notas.append(f"OCR parcial: {det}")
+    esc = lec.get("escalada")
+    if esc == "resolvio":
+        notas.append("🔎 Lo primero que leyó la IA no cuadraba con el texto del PDF; se volvió a leer con un modelo más fuerte y ahora sí cuadra.")
+    elif esc == "mejoro":
+        notas.append("🔎 Lo primero que leyó la IA no cuadraba con el texto del PDF; con un modelo más fuerte mejoró, pero aún queda algo por confirmar.")
+    elif esc == "sin_cambio":
+        notas.append("🔎 Lo que leyó la IA no cuadraba con el texto del PDF; se volvió a leer con un modelo más fuerte y siguió igual: confírmalo mirando el documento.")
+    elif esc == "fallo":
+        notas.append("🔎 Lo que leyó la IA no cuadraba con el texto del PDF y no se pudo hacer la segunda lectura con el modelo más fuerte: confírmalo mirando el documento.")
+    return notas
 
 
 def _slug_archivo(t: str, largo: int = 48) -> str:
@@ -95,13 +188,21 @@ def render_mesa_tramite(ctx: dict):
     ss = st.session_state
     st.markdown(CSS, unsafe_allow_html=True)
     _preparar(ctx)
+    quien = _quien("mesa")
     st.markdown(
-        "<p style='color:#475569;'>Elige el trámite y la <b>mesa</b> te dice qué hojas del formulario FM007 se usan, qué documentos hay que reunir "
-        "(con su condición, aunque hoy no apliquen), qué código de tarifa corresponde y qué alertas trae el formato. "
-        "Los agentes <b>solo avisan</b>: no llenan el formulario ni mandan nada por su cuenta.</p>", unsafe_allow_html=True)
+        f"<div class='ag-fila'>{_cara('mesa', 'reposo', 72)}<p>Elige el trámite y la <b>mesa</b>{f' (con {_esc(quien)}, el gerente)' if quien else ''} te dice qué hojas del formulario FM007 se usan, "
+        "qué documentos hay que reunir (con su condición, aunque hoy no apliquen), qué código de tarifa corresponde y qué alertas trae el formato. "
+        "Los agentes <b>solo avisan</b>: no llenan el formulario ni mandan nada por su cuenta.</p></div>", unsafe_allow_html=True)
     est = na.estados(ss)
-    chips = [f"{'🟢' if est[a.clave] else '⚪'} {a.nombre}" for g in (na.G_GERENCIA, na.G_RIESGO, na.G_DOCUMENTO) for a in na.agentes_de(g, True)]
-    st.caption("Equipo de hoy: " + "  ·  ".join(chips) + "  (⚪ = apagado por el administrador)")
+    equipo = [a for g in (na.G_GERENCIA, na.G_RIESGO, na.G_DOCUMENTO) for a in na.agentes_de(g, True)]
+    if _rostros() is not None:
+        st.markdown("<div class='ag-chips'>" + "".join(
+            f"<span class='ag-chip{'' if est[a.clave] else ' off'}'>{_cara(a.clave, 'reposo' if est[a.clave] else 'apagado', 30)}{_esc(_quien(a.clave))}"
+            f"<span style='color:#94a3b8'>· {_esc(_nombre_limpio(a.nombre).split(' — ')[0])}</span></span>" for a in equipo) + "</div>", unsafe_allow_html=True)
+        st.caption("Equipo de hoy (en gris y dormido = apagado por el administrador).")
+    else:
+        chips = [f"{'🟢' if est[a.clave] else '⚪'} {a.nombre}" for a in equipo]
+        st.caption("Equipo de hoy: " + "  ·  ".join(chips) + "  (⚪ = apagado por el administrador)")
     if na.aviso_persistencia(ss):
         st.caption("⚠️ " + na.aviso_persistencia(ss))
     t1, t2, t3 = st.tabs(["🧭 Plan del trámite", "✂️ FM007 recortado", "🔎 Revisar un documento"])
@@ -345,8 +446,30 @@ def _tab_fm007(ctx: dict, plan: nt.Plan):
 
 
 # ---- 3. revisar un documento ---------------------------------------------------------------------
-def _marca_ver(v) -> str:
-    return "✅ confirmado en el texto del PDF" if v is True else ("⚠️ no se encontró en el texto del PDF" if v is False else "➖ no se pudo comprobar (imagen)")
+def _marca_ver(v, lec: dict | None = None) -> str:
+    ocr = bool(lec and lec.get("paginas_ocr"))
+    if v is True:
+        return "✅ confirmado en el texto del PDF" + (" (con OCR)" if ocr else "")
+    if v is False:
+        return "⚠️ no se encontró en el texto del PDF"
+    return "➖ no apareció en el texto del OCR (puede ser un error del OCR)" if ocr else "➖ no se pudo comprobar (imagen)"
+
+
+def _modo_texto(lec: dict) -> str:
+    return {"texto + imagen": "PDF con texto: lo que citó la IA se comprobó contra el texto del archivo",
+            "solo imagen (escaneado)": "PDF escaneado: leído solo como imagen, no se pudo comprobar el texto",
+            "escaneado + OCR": "PDF escaneado: se leyó con OCR y lo que citó la IA se comprobó contra ese texto",
+            "texto + OCR": "PDF con texto y páginas escaneadas (leídas con OCR)"}.get(lec.get("modo"), "")
+
+
+def _cabecera_resultado(clave: str, icono: str, nombre: str, veredicto: str):
+    """Encabezado de la tarjeta de un documento revisado: la cara del agente (con la expresión del veredicto) y el nombre del archivo."""
+    quien = _quien(clave)
+    cara = _cara(clave, _estado_cara(veredicto), 56)
+    if cara:
+        st.markdown(f"<div class='ag-cab'>{cara}<div><b>{_esc(nombre)}</b><br><span style='color:#64748b;font-size:12px'>revisado por {_esc(quien)}</span></div></div>", unsafe_allow_html=True)
+    else:
+        st.markdown(f"**{icono} {_esc(nombre)}**", unsafe_allow_html=True)
 
 
 def _si_no(v) -> str:
@@ -354,15 +477,28 @@ def _si_no(v) -> str:
 
 
 def _tab_documentos(ctx: dict):
+    agentes = na.agentes_de(na.G_DOCUMENTO, solo_construidos=True)
+    st.markdown("<p style='color:#475569;'>Cada tipo de documento tiene su propio agente, con sus propios criterios. Hoy están listos el del "
+                "<b>CVL (Certificado de Venta Libre)</b>, el de la <b>Cámara de Comercio</b> y el del <b>CCAA</b>; los demás se irán sumando de uno en uno. "
+                "La IA solo <b>lee</b> el documento; si sirve o no lo deciden tus criterios.</p>", unsafe_allow_html=True)
+    clave = st.selectbox("Tipo de documento", [a.clave for a in agentes], format_func=lambda c: na.agente(c).nombre, key="mesa_doc_tipo")
+    if clave == "cvl":
+        _revisar_cvl(ctx)
+        return
+    try:
+        espec = nd.especificacion(clave)
+    except ImportError as e:                                          # el módulo del agente no se subió a GitHub junto con los demás
+        st.error(f"Falta subir a GitHub el archivo de este agente. Detalle: {e}")
+        return
+    if espec is None:
+        st.info("Este agente todavía no tiene pantalla de revisión.")
+        return
+    _revisar_documento(ctx, espec)
+
+
+def _revisar_cvl(ctx: dict):
     ss = st.session_state
     usuario = ctx.get("usuario", "")
-    agentes = na.agentes_de(na.G_DOCUMENTO, solo_construidos=True)
-    st.markdown("<p style='color:#475569;'>Cada tipo de documento tiene su propio agente, con sus propios criterios. Hoy está listo el del "
-                "<b>CVL (Certificado de Venta Libre)</b>; los demás se irán sumando de uno en uno. La IA solo <b>lee</b> el documento; "
-                "si sirve o no lo deciden tus criterios.</p>", unsafe_allow_html=True)
-    clave = st.selectbox("Tipo de documento", [a.clave for a in agentes], format_func=lambda c: na.agente(c).nombre, key="mesa_doc_tipo")
-    if clave != "cvl":
-        return
     if not na.activo(ss, "cvl"):
         st.info("El agente CVL está apagado por el administrador. Mientras tanto, el CVL se revisa a mano con tus 5 criterios.")
         return
@@ -397,14 +533,17 @@ def _tab_documentos(ctx: dict):
     if actuales and st.button(f"🔎 Revisar con el agente CVL ({len(pendientes)} nuevo(s))" if pendientes else "🔎 Todo revisado", key="mesa_cvl_go",
                               type="primary", use_container_width=True, disabled=not pendientes):
         barra = st.progress(0.0, text="Leyendo los CVL…")
+        aviso = st.empty()
         for i, (h, nombre, data) in enumerate(pendientes):
             if i:
                 time.sleep(1.5)                                # espacia las llamadas a la IA (límite de peticiones por minuto)
             barra.progress(i / len(pendientes), text=f"Leyendo {nombre}…")
-            lec = ncv.leer_cvl(data, ia)
+            aviso.markdown(_html_leyendo("cvl", nombre, i, len(pendientes)), unsafe_allow_html=True)
+            lec = ncv.leer_cvl(data, ia, ctx.get("ia_leer_fuerte"))
             res = ncv.evaluar_lectura(lec, fecha, esperado)
             id_ = na.registrar_corrida(ss, "cvl", res.veredicto, nombre, usuario)
             store[h] = {"nombre": nombre, "lectura": lec, "ediciones": {}, "confirmado": False, "id": id_}
+        aviso.empty()
         barra.empty()
         st.rerun()
     if not actuales:
@@ -428,9 +567,184 @@ def _tab_documentos(ctx: dict):
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="mesa_cvl_dl")
 
 
+# ---- 3b. revisar un documento con un agente descrito por su especificación (Cámara de Comercio, CCAA…) ----------------
+def _md(t) -> str:
+    """Texto para st.error / st.warning / st.markdown: sin que «$» se tome por una fórmula."""
+    return str(t if t is not None else "").replace("$", "\\$")
+
+
+def _indice(lista, valor) -> int:
+    try:
+        return list(lista).index(valor)
+    except ValueError:
+        return 0
+
+
+def _widget_campo(c: nd.Campo, key: str, valor=None, usar_defecto: bool = True):
+    """Dibuja un campo según su tipo y devuelve lo que la persona puso (o lo que ya había)."""
+    v = c.defecto if (valor is None and usar_defecto) else valor
+    ayuda = c.ayuda or None
+    if c.tipo == "marca":
+        return st.checkbox(c.etiqueta, value=bool(v), key=key, help=ayuda)
+    if c.tipo == "entero":
+        return int(st.number_input(c.etiqueta, min_value=c.minimo, max_value=c.maximo, value=min(c.maximo, max(c.minimo, int(v or 0))), step=1, key=key, help=ayuda))
+    if c.tipo == "si_no":
+        return st.selectbox(c.etiqueta, [None, True, False], index=_indice([None, True, False], v), format_func=_si_no, key=key, help=ayuda)
+    if c.tipo == "opcion":
+        valores = [x for x, _ in c.opciones]
+        nombres = dict(c.opciones)
+        return st.selectbox(c.etiqueta, valores, index=_indice(valores, v), format_func=lambda x: nombres.get(x, str(x)), key=key, help=ayuda)
+    return st.text_input(c.etiqueta, value="" if v is None else str(v), key=key, help=ayuda)         # texto y fecha (la fecha se valida al aplicar)
+
+
+def _revisar_documento(ctx: dict, espec: nd.Espec):
+    ss = st.session_state
+    usuario = ctx.get("usuario", "")
+    clave, ag = espec.clave, na.agente(espec.clave)
+    if not na.activo(ss, clave):
+        st.info(f"El agente «{ag.nombre}» está apagado por el administrador. Mientras tanto, este documento se revisa a mano con tus criterios.")
+        return
+    with st.expander(f"{espec.icono} Los criterios de este agente", expanded=False):
+        for r in ag.reglas:
+            st.markdown(f"- {_md(r)}")
+    ia = ctx.get("ia_leer")
+    if ia is None:
+        st.warning("La lectura con IA no está configurada en esta instalación.")
+        return
+    c1, c2 = st.columns([1, 2])
+    fecha = c1.date_input(espec.fecha_etiqueta, value=nd.hoy_bogota(), key=f"doc_{clave}_fecha", help=espec.fecha_ayuda or None)
+    params, esperado = espec.params_por_defecto(), {}
+    with c2, st.expander("Parámetros y datos del trámite (opcional)"):
+        if espec.params:
+            st.markdown("**Parámetros del agente**")
+            for campo in espec.params:
+                params[campo.clave] = _widget_campo(campo, f"doc_{clave}_p_{campo.clave}")
+        if espec.esperado:
+            st.markdown("**Datos del trámite para comprobar**")
+            cols = st.columns(2)
+            for i, campo in enumerate(espec.esperado):
+                with cols[i % 2]:
+                    esperado[campo.clave] = _widget_campo(campo, f"doc_{clave}_e_{campo.clave}")
+
+    archivos = st.file_uploader(espec.archivo_etiqueta, type=["pdf"], accept_multiple_files=True, key=f"doc_{clave}_up")
+    store = ss.setdefault(f"mesa_{clave}", {})
+    actuales, vistos = [], set()
+    for f in archivos or []:
+        data = f.getvalue()
+        h = hashlib.sha256(data).hexdigest()[:16]
+        if h not in vistos:                                  # el mismo PDF subido dos veces se revisa una sola vez
+            vistos.add(h)
+            actuales.append((h, f.name, data))
+    pendientes = [x for x in actuales if x[0] not in store]
+    if actuales and st.button(f"🔎 Revisar con el agente ({len(pendientes)} nuevo(s))" if pendientes else "🔎 Todo revisado", key=f"doc_{clave}_go",
+                              type="primary", use_container_width=True, disabled=not pendientes):
+        barra = st.progress(0.0, text="Leyendo los documentos…")
+        aviso = st.empty()
+        for i, (h, nombre, data) in enumerate(pendientes):
+            if i:
+                time.sleep(1.5)                                # espacia las llamadas a la IA (límite de peticiones por minuto)
+            barra.progress(i / len(pendientes), text=f"Leyendo {nombre}…")
+            aviso.markdown(_html_leyendo(clave, nombre, i, len(pendientes)), unsafe_allow_html=True)
+            lec = nd.leer(espec, data, ia, ctx.get("ia_leer_fuerte"))
+            res = nd.evaluar_lectura(espec, lec, fecha, esperado, params)
+            id_ = na.registrar_corrida(ss, clave, res.veredicto, nombre, usuario)
+            store[h] = {"nombre": nombre, "lectura": lec, "ediciones": {}, "confirmado": False, "id": id_}
+        aviso.empty()
+        barra.empty()
+        st.rerun()
+    if not actuales:
+        st.info("Sube uno o varios documentos en PDF.")
+        return
+    resultados = []
+    for h, nombre, _ in actuales:
+        reg = store.get(h)
+        if reg is None:
+            continue
+        res = nd.evaluar_lectura(espec, reg["lectura"], fecha, esperado, params, reg["ediciones"], reg["confirmado"])
+        resultados.append((nombre, res))
+        _mostrar_resultado_doc(espec, h, nombre, reg, res, usuario)
+    if resultados:
+        if len(resultados) > 1:
+            st.markdown("##### Resumen")
+            st.dataframe(pd.DataFrame([{"Archivo": n, "Veredicto": f"{r.icono} {r.veredicto}",
+                                        "Motivo": (" ".join(r.motivos) if r.veredicto == nd.NO_SIRVE else (r.error or " ".join(r.por_confirmar)) if r.veredicto == nd.REVISAR
+                                                   else f"Cumple los {r.n_aplican} criterios que aplican.")} for n, r in resultados]), hide_index=True, use_container_width=True)
+        st.download_button("📥 Descargar el informe (Excel)", data=nd.informe_xlsx(espec, resultados), file_name=f"Revision_{espec.slug}_{fecha.isoformat()}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"doc_{clave}_dl")
+
+
+def _mostrar_resultado_doc(espec: nd.Espec, h: str, nombre: str, reg: dict, res: nd.ResultadoDoc, usuario: str):
+    clave = espec.clave
+    with _caja():
+        _cabecera_resultado(clave, espec.icono, nombre, res.veredicto if not res.error else nd.REVISAR)
+        if res.error:
+            st.warning(f"🟡 REVISAR — {_md(res.error)}")
+        elif res.veredicto == nd.SIRVE:
+            st.success(f"✅ **SIRVE** — cumple los {res.n_aplican} criterios que aplican.")
+        elif res.veredicto == nd.NO_SIRVE:
+            st.error("⛔ **NO SIRVE**\n\n" + "\n".join(f"- {_md(m)}" for m in res.motivos))
+            if res.por_confirmar:
+                st.caption(_md("Además, por confirmar: " + " ".join(res.por_confirmar)))
+        else:
+            st.warning("🟡 **REVISAR**\n\n" + "\n".join(f"- {_md(m)}" for m in res.por_confirmar))
+        if res.avisos and not res.error:
+            st.info("\n".join(f"- {_md(a)}" for a in res.avisos))
+        for nota in _notas_lectura(res.lectura):
+            st.caption(_md(nota))
+        if res.lectura.get("corregido"):
+            st.caption("✏️ Evaluado con datos corregidos o confirmados por ti.")
+        if not res.error:
+            with st.expander("Ver los criterios y lo que leyó la IA"):
+                st.dataframe(pd.DataFrame([{"N°": x.n, "Criterio": x.nombre, "Resultado": f"{nd.ICONO_ESTADO[x.estado]} {x.estado}", "Detalle": x.detalle, "Pág.": str(x.pagina or "")}
+                                           for x in res.criterios]), hide_index=True, use_container_width=True)
+                if espec.datos_tabla:
+                    st.dataframe(pd.DataFrame([{"Dato": a, "Lo que leyó": b, "Comprobación": _marca_ver(res.verificacion.get(k), res.lectura) if k else ""}
+                                               for a, b, k in espec.datos_tabla(res)]), hide_index=True, use_container_width=True)
+                if res.lectura:
+                    st.caption(f"Páginas: {res.lectura.get('n_paginas', '—')}" + (f" · {_modo_texto(res.lectura)}" if _modo_texto(res.lectura) else ""))
+            _form_correccion_doc(espec, h, reg, res)
+        b1, b2 = st.columns([1, 3])
+        if b1.button("🔄 Volver a leer", key=f"doc_{clave}_releer_{h}", help="Vuelve a pedirle la lectura a la IA (descarta las correcciones)."):
+            st.session_state[f"mesa_{clave}"].pop(h, None)
+            st.rerun()
+        with b2:
+            _valoracion(clave, reg.get("id") or "", f"{clave}_{h}", usuario, "¿Qué tal salió esta revisión?")
+
+
+def _form_correccion_doc(espec: nd.Espec, h: str, reg: dict, res: nd.ResultadoDoc):
+    clave, c, base = espec.clave, res.campos, reg["lectura"].campos
+    with st.expander("✏️ Corregir lo que leyó la IA (se vuelve a evaluar sin gastar otra lectura)"):
+        with st.form(f"doc_form_{clave}_{h}"):
+            valores = {}
+            cols = st.columns(2)
+            for i, campo in enumerate(espec.correccion):
+                with cols[i % 2]:
+                    valores[campo.clave] = _widget_campo(campo, f"doc_{clave}_c_{h}_{campo.clave}", c.get(campo.clave), usar_defecto=False)
+            conf = st.checkbox("Revisé el documento y todo lo que leyó la IA está bien", value=reg["confirmado"], key=f"doc_{clave}_conf_{h}")
+            if st.form_submit_button("Aplicar y volver a evaluar", use_container_width=True):
+                nuevos = {}
+                for campo in espec.correccion:
+                    v = valores[campo.clave]
+                    if campo.tipo == "fecha":
+                        t = (v or "").strip()
+                        f = nd.parse_fecha(t)
+                        if t and not f:
+                            st.error("Escribe las fechas completas como AAAA-MM-DD (por ejemplo 2026-06-15).")
+                            return
+                        v = f.isoformat() if f else None
+                    elif campo.tipo == "entero":
+                        v = int(v) or None
+                    elif campo.tipo == "texto":
+                        v = (v or "").strip()
+                    nuevos[campo.clave] = v
+                reg["ediciones"] = {k: v for k, v in nuevos.items() if v != base.get(k) and not (v in ("", None) and base.get(k) in ("", None))}
+                reg["confirmado"] = bool(conf)
+                st.rerun()
+
+
 def _mostrar_resultado(h: str, nombre: str, reg: dict, res: ncv.ResultadoCVL, fecha, esperado, usuario: str, ia):
     with _caja():
-        st.markdown(f"**📜 {_esc(nombre)}**", unsafe_allow_html=True)
+        _cabecera_resultado("cvl", "📜", nombre, res.veredicto if not res.error else ncv.REVISAR)
         if res.error:
             st.warning(f"🟡 REVISAR — {res.error}")
         elif res.veredicto == ncv.SIRVE:
@@ -441,8 +755,8 @@ def _mostrar_resultado(h: str, nombre: str, reg: dict, res: ncv.ResultadoCVL, fe
                 st.caption("Además, por confirmar: " + " ".join(res.por_confirmar))
         else:
             st.warning("🟡 **REVISAR**\n\n" + "\n".join(f"- {m}" for m in res.por_confirmar))
-        if res.lectura.get("modo") == "solo imagen (escaneado)":
-            st.caption("El PDF es una imagen: la IA lo leyó visualmente y no se pudo comprobar el texto literal. Confirma lo importante mirando el documento.")
+        for nota in _notas_lectura(res.lectura):
+            st.caption(nota)
         if res.lectura.get("corregido"):
             st.caption("✏️ Evaluado con datos corregidos o confirmados por ti.")
         if not res.error:
@@ -459,15 +773,13 @@ def _mostrar_resultado(h: str, nombre: str, reg: dict, res: ncv.ResultadoCVL, fe
                           else _si_no(c.get("apostille_presente")), res.verificacion.get("apostille_persona")),
                          ("Fabricantes · productos", f"{ncv.valor_legible(c.get('fabricantes'))} · {ncv.valor_legible(c.get('productos'))}", None),
                          ("Referencias", ncv.valor_legible(c.get("referencias")), None)]
-                st.dataframe(pd.DataFrame([{"Dato": a, "Lo que leyó": b, "Comprobación": _marca_ver(v) if v is not None or a in ("Quién lo expide", "Quién lo firma") else ""} for a, b, v in datos]),
+                st.dataframe(pd.DataFrame([{"Dato": a, "Lo que leyó": b, "Comprobación": _marca_ver(v, res.lectura) if v is not None or a in ("Quién lo expide", "Quién lo firma") else ""} for a, b, v in datos]),
                              hide_index=True, use_container_width=True)
                 if res.cobertura:
                     st.dataframe(pd.DataFrame([{"Lo que busca el trámite": x["que"], "Valor": x["buscado"], "En el CVL": f"{ncv.ICONO_ESTADO[x['estado']]} {x['detalle']}"} for x in res.cobertura]),
                                  hide_index=True, use_container_width=True)
                 if res.lectura:
-                    modo = {"texto + imagen": "con texto: lo que citó la IA se comprobó contra el texto del archivo",
-                            "solo imagen (escaneado)": "escaneado: leído solo como imagen, no se pudo comprobar el texto"}.get(res.lectura.get("modo"), "")
-                    st.caption(f"Páginas: {res.lectura.get('n_paginas', '—')}" + (f" · PDF {modo}" if modo else ""))
+                    st.caption(f"Páginas: {res.lectura.get('n_paginas', '—')}" + (f" · {_modo_texto(res.lectura)}" if _modo_texto(res.lectura) else ""))
             _form_correccion(h, reg, res)
         b1, b2 = st.columns([1, 3])
         if b1.button("🔄 Volver a leer", key=f"cvl_releer_{h}", help="Vuelve a pedirle la lectura a la IA (descarta las correcciones)."):
@@ -515,11 +827,24 @@ def _form_correccion(h: str, reg: dict, res: ncv.ResultadoCVL):
 
 
 # =============================================================================================
-#  Panel de agentes (administrador)
+#  Equipo de agentes (lo ven todos; solo el administrador enciende o apaga)
 # =============================================================================================
+def _titulo_agente(a: na.Agente, corto: bool = True) -> str:
+    """«Vera · CVL»: el nombre del personaje y la tarea del agente (sin emoji)."""
+    n = _nombre_limpio(a.nombre)
+    if corto:
+        n = n.split(" — ")[0]
+    q = _quien(a.clave)
+    return f"{q} · {n}" if q else a.nombre
+
+
 def _organigrama_html(est: dict) -> str:
     def nodo(a, extra=""):
-        return f'<div class="nodo {"" if est.get(a.clave, True) else "off"}">{_esc(a.nombre)}{extra}</div>'
+        on = est.get(a.clave, True)
+        cara = _cara(a.clave, "reposo" if on else "apagado", 46)
+        if cara:
+            return f'<div class="nodo cara {"" if on else "off"}">{cara}<div class="ntxt"><b>{_esc(_titulo_agente(a))}</b>{extra}</div></div>'
+        return f'<div class="nodo {"" if on else "off"}">{_esc(a.nombre)}{extra}</div>'
     mesa, riesgo = na.agente("mesa"), na.agente("riesgo")
     docs = na.agentes_de(na.G_DOCUMENTO)
     construidos = [a for a in docs if a.construido]
@@ -556,40 +881,50 @@ def _linea_estadisticas(s: dict | None) -> str:
     return " · ".join(partes)
 
 
-def _tarjeta_agente(a: na.Agente, est: dict, ver: int, stats: dict, usuario: str):
+def _tarjeta_agente(a: na.Agente, est: dict, ver: int, stats: dict, usuario: str, es_admin: bool = False):
+    on = bool(est[a.clave])
     with _caja():
-        c1, c2 = st.columns([6, 1.5])
+        cara = _cara(a.clave, "reposo" if on else "apagado", 72)
+        if cara:
+            c0, c1, c2 = st.columns([1.3, 6, 2])
+            c0.markdown(cara, unsafe_allow_html=True)
+        else:
+            c1, c2 = st.columns([6, 1.5])
         with c1:
-            insignia = "🔒 siempre encendido" if a.fijo else ("🟢 encendido" if est[a.clave] else "⚪ apagado")
-            st.markdown(f"**{a.nombre}** &nbsp; <span class='mt-badge {'mt-ok' if est[a.clave] else 'mt-no'}'>{insignia}</span>"
+            insignia = "🔒 siempre encendido" if a.fijo else ("🟢 encendido" if on else "⚪ apagado")
+            st.markdown(f"**{_esc(_titulo_agente(a, corto=False))}** &nbsp; <span class='mt-badge {'mt-ok' if on else 'mt-no'}'>{insignia}</span>"
                         + (" &nbsp; <span class='mt-badge mt-info'>usa IA</span>" if a.usa_ia else ""), unsafe_allow_html=True)
             st.caption(a.resumen)
         with c2:
             if a.fijo:
                 st.caption("No se apaga")
-            else:
+            elif es_admin:
                 k = f"ag_tg_{a.clave}_{ver}"
-                st.toggle("Encendido", value=est[a.clave], key=k, on_change=_al_cambiar_interruptor, args=(a.clave, k, usuario))
+                st.toggle("Encendido", value=on, key=k, on_change=_al_cambiar_interruptor, args=(a.clave, k, usuario))
+            else:
+                st.caption("Solo el administrador lo enciende o apaga")
         st.caption(_linea_estadisticas(stats.get(a.clave)))
         with st.expander("Cómo trabaja"):
             if a.recibe_de:
-                st.markdown("**Recibe de:** " + " → ".join(na.agente(d).nombre for d in a.recibe_de))
+                st.markdown("**Recibe de:** " + " → ".join(_titulo_agente(na.agente(d)) for d in a.recibe_de))
             if a.numerales:
                 st.markdown(f"**Dónde aparece en el formulario:** {a.numerales}")
             for r in a.reglas:
-                st.markdown(f"- {r}")
+                st.markdown(f"- {_md(r)}")
             if a.si_se_apaga:
-                st.markdown(f"**Si lo apagas:** {a.si_se_apaga}")
+                st.markdown(f"**Si lo apagas:** {_md(a.si_se_apaga)}")
 
 
 def render_panel_agentes(ctx: dict):
     ss = st.session_state
     st.markdown(CSS, unsafe_allow_html=True)
     usuario = ctx.get("usuario", "")
+    es_admin = bool(ctx.get("es_admin"))
     _preparar(ctx)
-    st.markdown("<p style='color:#475569;'>Aquí ves cómo trabaja cada agente, lo enciendes o apagas, y cómo le ha ido. Cada uno hace una sola cosa y "
-                "<b>solo avisa</b>: ninguno cambia datos por su cuenta. Los cambios se guardan en la hoja de Google (con quién y cuándo) y llegan a los demás "
-                "usuarios en pocos minutos.</p>", unsafe_allow_html=True)
+    st.markdown("<p style='color:#475569;'>Este es el equipo que trabaja en cada trámite: cada agente tiene su nombre, su cara y una sola tarea, y "
+                "<b>solo avisa</b>: ninguno cambia datos por su cuenta. "
+                + ("Como administrador, tú enciendes o apagas a cada uno. " if es_admin else "Solo el administrador los enciende o apaga. ")
+                + "Los cambios se guardan en la hoja de Google (con quién y cuándo) y llegan a los demás usuarios en pocos minutos.</p>", unsafe_allow_html=True)
     if na.aviso_persistencia(ss):
         st.warning(na.aviso_persistencia(ss))
     if st.button("🔄 Actualizar interruptores y estadísticas", key="ag_refrescar"):
@@ -605,10 +940,10 @@ def render_panel_agentes(ctx: dict):
         st.markdown(f"##### {na.NOMBRE_GRUPO[g]}")
         st.caption(descripciones[g])
         for a in ags:
-            _tarjeta_agente(a, est, ver, stats, usuario)
+            _tarjeta_agente(a, est, ver, stats, usuario, es_admin)
     por_construir = [a for a in na.registro() if not a.construido]
     with st.expander(f"🛠️ Documentos que todavía no tienen agente ({len(por_construir)})"):
-        st.caption("Salen de los anexos del formulario. Cuando definamos los criterios de uno, se construye y aparece arriba con su interruptor. "
+        st.caption("Salen de los anexos del formulario. Cuando definamos los criterios de uno, se construye y aparece arriba con su cara y su interruptor. "
                    "«Criterio de Tree» es lo que ya me has dicho de ese documento.")
         st.dataframe(pd.DataFrame([{"Documento": a.nombre.replace("📄 ", ""), "Numeral": a.numerales, "Criterio de Tree ya definido": a.criterios_tree or "—"} for a in por_construir]),
                      hide_index=True, use_container_width=True)

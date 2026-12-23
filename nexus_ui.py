@@ -560,6 +560,27 @@ def _aviso_apagados(apagados, donde: str):
     st.warning(f"⏸ Hay controles apagados por el administrador ({nombres}). {donde}")
 
 
+def _caras_equipo(estados: dict) -> str:
+    """Fila con la cara de cada revisor. `estados`: {clave: «reposo»/«leyendo»/«ok»/«revisar»/«mal»/«apagado»}.
+    Es un adorno: si falta nexus_rostros (o cualquier otra cosa falla) devuelve «» y la pantalla sigue igual."""
+    try:
+        import html as _html
+        import nexus_agentes as na
+        import nexus_calidad as nq
+        import nexus_rostros as nr
+        trozos = []
+        for clave, _nombre, _desc in nq.AGENTES:
+            a = na.agente(clave)
+            quien = nr.persona(clave, a.grupo).nombre
+            rol = _html.escape(a.nombre.split(" ", 1)[-1] if a.nombre[:1] and not a.nombre[:1].isalnum() else a.nombre)
+            trozos.append(f"<div style='text-align:center;width:104px'>{nr.rostro_img(clave, estados.get(clave, 'reposo'), 68, a.grupo)}"
+                          f"<div style='font-size:13px;font-weight:700;color:#0b1d3a;margin-top:2px'>{_html.escape(quien)}</div>"
+                          f"<div style='font-size:11px;color:#64748b;line-height:13px'>{rol}</div></div>")
+        return "<div style='display:flex;flex-wrap:wrap;gap:10px 16px;justify-content:center;margin:6px 0 10px 0'>" + "".join(trozos) + "</div>"
+    except Exception:
+        return ""
+
+
 def _paso_calidad():
     import nexus_calidad as nq
     ss = st.session_state
@@ -574,7 +595,9 @@ def _paso_calidad():
     st.caption("Siete revisores independientes miran la tabla desde ángulos distintos antes de que algo salga hacia INVIMA: "
                + " · ".join(n for _, n, _ in nq.AGENTES) + ". Ninguno cambia un código; solo avisan.")
     _aviso_apagados(apagados, "Lo que ellos revisan no se mirará en esta revisión.")
+    zona_caras = st.empty()
     if st.button("🧪 Ejecutar el equipo de revisores", key="cod_btn_qc", use_container_width=True, type="primary"):
+        zona_caras.markdown(_caras_equipo({c: ("apagado" if c in apagados else "leyendo") for c, _n, _d in nq.AGENTES}), unsafe_allow_html=True)
         with st.spinner("Los revisores están trabajando…"):
             ss["cod_h"] = nq.revisar_tabla(ss["cod_tabla"], listas=_listas_vigentes(), gmdn_ref=ss.get("gmdn_ref") or None, agentes=agentes)
             ss["cod_h_firma"] = _firma(ss["cod_tabla"])
@@ -594,6 +617,9 @@ def _paso_calidad():
     n_adv = int(equipo["Advertencias"].sum())
     if apagados_h:
         st.caption("«Listo para cargar» significa solo que los controles que estuvieron encendidos no encontraron errores.")
+    por_nombre = {n: c for c, n, _ in nq.AGENTES}
+    semaforo = {"⛔": "mal", "⚠️": "revisar", "✅": "ok", "⏸ apagado": "apagado"}
+    zona_caras.markdown(_caras_equipo({por_nombre.get(f["Agente"], ""): semaforo.get(str(f["Semáforo"]).strip(), "reposo") for _, f in equipo.iterrows()}), unsafe_allow_html=True)
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Registros listos", f"{int((resumen['Estado'].str.startswith('✅')).sum())} / {len(resumen)}")
     k2.metric("Errores", n_err)
@@ -837,7 +863,8 @@ def render_diagnostico(ctx: dict):
     st.markdown("##### 🧩 Archivos de la aplicación")
     filas = []
     for mod in ("nexus_codigos", "nexus_semantico", "nexus_invima", "nexus_calidad", "nexus_dossier", "nexus_ui",
-                "nexus_fm007_datos", "nexus_tramite", "nexus_cvl", "nexus_agentes", "nexus_mesa_ui"):
+                "nexus_fm007_datos", "nexus_tramite", "nexus_cvl", "nexus_ocr", "nexus_cruce", "nexus_doc", "nexus_erl", "nexus_ccaa",
+                "nexus_agentes", "nexus_rostros", "nexus_mesa_ui"):
         try:
             m = importlib.import_module(mod)
             filas.append({"Archivo": mod + ".py", "Estado": "✅ cargado", "Versión": getattr(m, "VERSION", getattr(m, "VERSION_MOTOR", "—"))})

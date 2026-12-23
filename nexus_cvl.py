@@ -22,6 +22,7 @@ VERSION = "1.0"
 CLAVE_AGENTE = "cvl"
 
 import calendar
+import concurrent.futures
 import datetime
 import difflib
 import hashlib
@@ -31,6 +32,8 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
+
+import nexus_cruce as ncr
 
 # ---- vocabulario de resultados -----------------------------------------------------------------
 OK, MAL, REV, NA = "cumple", "no cumple", "revisar", "no aplica"
@@ -160,23 +163,57 @@ def comparar_nombres(a: str, b: str) -> Tuple[str, str]:
 # =============================================================================================
 #  Lectura del PDF
 # =============================================================================================
+_CONF = str.maketrans({"o": "0", "l": "1", "i": "1", "s": "5", "b": "8", "z": "2"})    # letras y números que el OCR confunde entre sí
+
+
+@dataclass
+class ResultadoOCR:
+    """Lo que devolvió el OCR (nexus_ocr.py) para las páginas que eran imagen."""
+    textos: Dict[int, str] = field(default_factory=dict)      # página (1 = la primera) -> texto
+    estado: str = ""                                          # aplicado | parcial | no_disponible | fallo
+    detalle: str = ""
+    segundos: float = 0.0
+    n_pedidas: int = 0
+
+
 @dataclass
 class InfoPDF:
     n_paginas: int = 0
-    paginas: List[str] = field(default_factory=list)     # texto de cada página (vacío si es imagen)
+    paginas: List[str] = field(default_factory=list)     # texto de cada página: el del PDF o, si la página era una imagen, el que sacó el OCR
     alnum: List[str] = field(default_factory=list)
+    ocr: List[bool] = field(default_factory=list)        # True si el texto de esa página salió de un OCR (puede tener errores)
+    ocr_estado: str = ""                                 # "" (no hizo falta) · aplicado · parcial · no_disponible · fallo
+    ocr_detalle: str = ""
     error: str = ""
 
     @property
     def con_texto(self) -> bool:
+        """Hay texto (del PDF o del OCR) con qué comparar."""
         return any(len(t.strip()) >= 40 for t in self.paginas)
 
     def pagina_tiene_texto(self, n: int) -> bool:
         return 1 <= n <= len(self.paginas) and len(self.paginas[n - 1].strip()) >= 40
 
+    def es_ocr(self, n: int) -> bool:
+        return 1 <= n <= len(self.ocr) and bool(self.ocr[n - 1])
+
+    @property
+    def hay_ocr(self) -> bool:
+        return any(self.ocr)
+
+    @property
+    def con_texto_propio(self) -> bool:
+        """El PDF trae texto propio (no es solo un escaneado pasado por OCR)."""
+        return any(self.pagina_tiene_texto(i + 1) and not self.es_ocr(i + 1) for i in range(len(self.paginas)))
+
     @property
     def todo_alnum(self) -> str:
         return "".join(self.alnum)
+
+    @property
+    def todo_canon(self) -> str:
+        """El texto con las confusiones típicas del OCR igualadas (para compararlo con un texto de OCR)."""
+        return self.todo_alnum.translate(_CONF)
 
 
 def _texto_util(t: str) -> bool:
@@ -215,6 +252,7 @@ def leer_pdf(pdf_bytes: bytes) -> InfoPDF:
             t = ""
         info.paginas.append(t if _texto_util(t) else "")
     info.alnum = [_alnum(t) for t in info.paginas]
+    info.ocr = [False] * len(info.paginas)
     return info
 
 
@@ -224,8 +262,41 @@ def _fragmentos_cita(cita: str) -> List[str]:
     return [_alnum(p) for p in partes if len(_alnum(p)) >= 8]
 
 
+def _aprox_en(frag: str, texto: str, max_err: int) -> bool:
+    """¿`frag` aparece en `texto` con a lo sumo `max_err` errores (letras cambiadas, de más o de menos)? Búsqueda aproximada de subcadena (Sellers) con numpy.
+    Ambos vienen en minúscula y sin signos (letras y números)."""
+    p = frag.encode("ascii", "ignore")
+    t = texto.encode("ascii", "ignore")
+    if not p:
+        return True
+    if not t or len(p) > len(t) + max_err:
+        return False
+    try:
+        import numpy as np
+    except ImportError:                                                    # sin numpy no hay búsqueda aproximada
+        return False
+    ta = np.frombuffer(t, dtype=np.uint8)
+    n = len(ta)
+    idx = np.arange(n + 1, dtype=np.int32)
+    fila = np.zeros(n + 1, dtype=np.int32)
+    for i, ch in enumerate(p, 1):
+        nueva = np.empty(n + 1, dtype=np.int32)
+        nueva[0] = i
+        nueva[1:] = np.minimum(fila[:-1] + (ta != ch), fila[1:] + 1)
+        fila = np.minimum.accumulate(nueva - idx) + idx
+        if int(fila.min()) > max_err:
+            return False
+    return int(fila.min()) <= max_err
+
+
+def _tolerancia(frag: str) -> int:
+    """Errores que se perdonan al buscar una frase en un texto de OCR: 1 en las cortas, cerca del 12 % en las largas."""
+    return 1 if len(frag) < 20 else max(2, int(len(frag) * 0.12))
+
+
 def cita_en_pdf(cita: str, pagina: Optional[int], info: InfoPDF) -> Optional[bool]:
-    """¿La cita está LITERALMENTE en el texto del PDF? True / False / None (no se puede saber: sin texto, página escaneada o cita muy corta)."""
+    """¿La cita está LITERALMENTE en el texto del PDF? True / False / None (no se puede saber: sin texto, página escaneada sin OCR o cita muy corta).
+    Si el texto salió de un OCR, que no aparezca nunca da False (el OCR se equivoca): solo se puede confirmar."""
     if not info.con_texto:
         return None
     frags = _fragmentos_cita(cita)
@@ -233,24 +304,143 @@ def cita_en_pdf(cita: str, pagina: Optional[int], info: InfoPDF) -> Optional[boo
         return None
     pag_ok = pagina is not None and info.pagina_tiene_texto(pagina)
     if pagina is not None and not pag_ok and any(not info.pagina_tiene_texto(i + 1) for i in range(info.n_paginas)):
-        return None                                   # la cita dice estar en una página escaneada: no hay texto con qué compararla
+        return None                                   # la cita dice estar en una página sin texto: no hay con qué compararla
     if all(f in info.todo_alnum for f in frags):
         return True
+    if info.hay_ocr:
+        canon = info.todo_canon
+        if all(_aprox_en(f.translate(_CONF), canon, _tolerancia(f)) for f in frags):
+            return True
+        return None
     if any(not info.pagina_tiene_texto(i + 1) for i in range(info.n_paginas)):
         return None                                   # puede estar en una página escaneada
     return False
 
 
 def nombre_en_pdf(nombre: str, info: InfoPDF) -> Optional[bool]:
-    """¿Cada palabra del nombre aparece en el texto del PDF? True / False / None (sin texto que comparar)."""
+    """¿Cada palabra del nombre aparece en el texto del PDF? True / False / None (sin texto que comparar, o texto de OCR que no lo confirma)."""
     toks = [t for t in _tokens_nombre(nombre) if len(t) > 1]
     if not toks or not info.con_texto:
         return None
     if all(t in info.todo_alnum for t in toks):
         return True
+    if info.hay_ocr:
+        canon = info.todo_canon
+        if all(t.translate(_CONF) in canon or (len(t) >= 5 and _aprox_en(t.translate(_CONF), canon, 1)) for t in toks):
+            return True
+        return None
     if any(not info.pagina_tiene_texto(i + 1) for i in range(info.n_paginas)):
         return None
     return False
+
+
+def _ref_re(ref: str, canon: bool = False):
+    """La referencia como palabra completa: entre un carácter y otro puede haber espacios, guiones o puntos («EZ-1», «EZ 1»); antes y después no puede
+    haber letras ni números (así «AED300» no cuenta dentro de «AED3000»)."""
+    a = _alnum(ref)
+    if canon:
+        a = a.translate(_CONF)
+    return re.compile(r"(?<![a-z0-9])" + r"[^a-z0-9]{0,3}".join(re.escape(ch) for ch in a) + r"(?![a-z0-9])")
+
+
+def ref_en_texto(ref: str, info: Optional[InfoPDF]) -> Tuple[str, Optional[int]]:
+    """¿La referencia aparece en el texto del PDF? ('si', pág.) · ('no', None): todo el PDF tiene texto propio y no está · ('quiza_no', None): hay texto de OCR
+    o páginas sin texto y no apareció (no se puede concluir) · ('sin_texto', None): el PDF no tiene texto."""
+    if info is None or not info.con_texto:
+        return "sin_texto", None
+    rx, rxc = _ref_re(ref), _ref_re(ref, True)
+    incompleto = False
+    for i, t in enumerate(info.paginas, 1):
+        if not info.pagina_tiene_texto(i):
+            incompleto = True
+            continue
+        plano = _sin_tildes(t).lower()
+        if info.es_ocr(i):
+            incompleto = True
+            if rxc.search(plano.translate(_CONF)):
+                return "si", i
+        elif rx.search(plano):
+            return "si", i
+    return ("quiza_no" if incompleto else "no"), None
+
+
+def _ref_en_lista(ref: str, items: List[str]) -> bool:
+    """¿La referencia está entre lo que leyó la IA (referencias y productos), como palabra completa y no como pedazo de otra?"""
+    a = _alnum(ref)
+    for x in items:
+        toks = re.findall(r"[a-z0-9]+", _sin_tildes(x).lower())
+        for i in range(len(toks)):
+            acum = ""
+            for j in range(i, min(len(toks), i + 5)):
+                acum += toks[j]
+                if acum == a:
+                    return True
+                if len(acum) > len(a):
+                    break
+    return False
+
+
+# =============================================================================================
+#  OCR de las páginas que son imagen
+# =============================================================================================
+TIEMPO_ESPERA_OCR = 150          # segundos que se espera al OCR después de que la IA terminó
+
+
+def lanzar_ocr(pdf_bytes: bytes, info: InfoPDF):
+    """Pone a correr en segundo plano (mientras la IA lee) el OCR de las páginas que no tienen texto. None si no hace falta."""
+    faltan = [i + 1 for i in range(info.n_paginas) if not info.pagina_tiene_texto(i + 1)]
+    if not faltan:
+        return None
+    try:
+        import nexus_ocr
+        return nexus_ocr.lanzar(pdf_bytes, faltan)
+    except ImportError as e:
+        futuro: concurrent.futures.Future = concurrent.futures.Future()
+        futuro.set_result(ResultadoOCR(estado="no_disponible", detalle=f"Falta el archivo del OCR (nexus_ocr.py): {e}", n_pedidas=len(faltan)))
+        return futuro
+
+
+def aplicar_ocr(info: InfoPDF, r: ResultadoOCR) -> None:
+    """Mete en `info` el texto del OCR, solo en las páginas que no tenían texto y solo si salió legible."""
+    info.ocr_estado, info.ocr_detalle = r.estado, r.detalle
+    if len(info.ocr) != len(info.paginas):
+        info.ocr = [False] * len(info.paginas)
+    leidas = 0
+    for n, t in sorted(r.textos.items()):
+        if 1 <= n <= info.n_paginas and not info.pagina_tiene_texto(n) and _texto_util(t) and len(_alnum(t)) >= 20:
+            info.paginas[n - 1], info.alnum[n - 1], info.ocr[n - 1] = t, _alnum(t), True
+            leidas += 1
+    if r.estado in ("aplicado", "parcial"):
+        pedidas = r.n_pedidas or len(r.textos)
+        if leidas == 0:
+            info.ocr_estado, info.ocr_detalle = "fallo", "El OCR no encontró texto legible en las páginas escaneadas."
+        elif leidas < pedidas:
+            info.ocr_estado = "parcial"
+            info.ocr_detalle = info.ocr_detalle or f"El OCR leyó {leidas} de {pedidas} páginas escaneadas (las otras salieron ilegibles)."
+
+
+def completar_ocr(info: InfoPDF, trabajo) -> None:
+    """Espera el OCR y mete su texto en `info`. No lanza excepciones: si algo falla, `info.ocr_estado` lo dice."""
+    if trabajo is None:
+        return
+    try:
+        r = trabajo.result(timeout=TIEMPO_ESPERA_OCR)
+    except Exception as e:                                                  # noqa: BLE001
+        info.ocr_estado, info.ocr_detalle = "fallo", f"El OCR no terminó ({type(e).__name__})."
+        return
+    aplicar_ocr(info, r)
+
+
+def modo_lectura(info: InfoPDF) -> str:
+    """Cómo se leyó el PDF (para decírselo a la persona)."""
+    if info.hay_ocr:
+        return "texto + OCR" if info.con_texto_propio else "escaneado + OCR"
+    return "texto + imagen" if info.con_texto else "solo imagen (escaneado)"
+
+
+def datos_lectura(info: InfoPDF) -> dict:
+    return {"n_paginas": info.n_paginas, "con_texto": info.con_texto_propio, "modo": modo_lectura(info), "ocr": info.ocr_estado,
+            "ocr_detalle": info.ocr_detalle, "paginas_ocr": sum(1 for x in info.ocr if x)}
 
 
 # =============================================================================================
@@ -292,7 +482,7 @@ PROMPT_SISTEMA = (
     "ministerio de salud…), camara_comercio, gremio_asociacion, fabricante, notario, tercero (consultora, abogado, despachante u otro particular), otro, no_determinable.\n"
     "8. «rol» del firmante: funcionario_autoridad (firma como funcionario de la autoridad sanitaria que expide), notario, tercero, no_determinable.\n"
     "9. «persona_certificada» del apostille es el nombre de la casilla «has been signed by» / «ha sido firmado por»: la persona cuya firma certifica el apostille.\n"
-    "10. «vigencia.declarada» es true solo si el documento dice por cuánto tiempo o hasta cuándo es válido; false si no dice nada de su vigencia.\n"
+    "10. «vigencia.declarada» es true solo si el documento dice por cuánto tiempo o hasta cuándo es válido; false si no dice nada de su vigencia. «fecha_vencimiento» solo si el documento ESCRIBE esa fecha; si dice un plazo («válido por dos años»), llena «duracion_meses» y deja «fecha_vencimiento» en null: NO calcules fechas, el programa hace la cuenta.\n"
     "11. «intervencion_notarial» es true solo si el documento lleva firma, sello o certificación de un notario (notary public).\n"
     "12. Si algo no existe en el documento (por ejemplo no hay apostille), usa «presente»: false y null en los demás campos de ese bloque.\n\n"
     "Responde ÚNICAMENTE con un objeto JSON válido (sin ``` y sin texto antes ni después) con esta forma exacta; los valores de abajo son solo un ejemplo "
@@ -301,11 +491,11 @@ PROMPT_SISTEMA = (
 
 
 def construir_mensaje(info: InfoPDF) -> str:
-    if info.con_texto:
+    if info.con_texto_propio:
         partes = []
         total = 0
         for i, t in enumerate(info.paginas, 1):
-            if not t.strip():
+            if not t.strip() or info.es_ocr(i):             # el texto de un OCR no se le pasa a la IA: así comprobar sus citas contra él es una lectura independiente
                 partes.append(f"=== PÁGINA {i} === (sin texto: léela como imagen)")
                 continue
             t = t.strip()
@@ -665,8 +855,9 @@ def _palabras(s: str) -> List[str]:
     return [t for t in re.sub(r"[^a-z0-9]+", " ", _sin_tildes(s).lower()).split() if t and t not in _SUFIJOS_EMPRESA]
 
 
-def _cubre(buscado: str, candidatos: List[str], texto_alnum: str, umbral: float = 0.8) -> Optional[bool]:
-    """¿El texto buscado (fabricante o producto) aparece entre lo leído o dentro del texto del PDF?"""
+def _cubre(buscado: str, candidatos: List[str], texto_alnum: str, umbral: float = 0.8, texto_canon: str = "") -> Optional[bool]:
+    """¿El texto buscado (fabricante o producto) aparece entre lo leído o dentro del texto del PDF? `texto_canon` (si el texto es de OCR): el mismo texto
+    con las confusiones típicas del OCR igualadas."""
     pb = _palabras(buscado)
     if not pb:
         return None
@@ -675,36 +866,59 @@ def _cubre(buscado: str, candidatos: List[str], texto_alnum: str, umbral: float 
         if pc and sum(1 for w in pb if w in pc) / len(pb) >= umbral:
             return True
     if texto_alnum:
-        return all(w in texto_alnum for w in pb) if len(pb) <= 6 else sum(1 for w in pb if w in texto_alnum) / len(pb) >= umbral
+        def esta(w: str) -> bool:
+            return w in texto_alnum or bool(texto_canon) and w.translate(_CONF) in texto_canon
+        return all(esta(w) for w in pb) if len(pb) <= 6 else sum(1 for w in pb if esta(w)) / len(pb) >= umbral
     return False if candidatos else None
 
 
 def evaluar_cobertura(c: dict, esperado: Optional[dict], info: Optional[InfoPDF]) -> List[dict]:
-    """Opcional: ¿el CVL nombra al fabricante, el producto y las referencias del trámite? (lo pide el formato; no es uno de los 5 criterios)."""
+    """Opcional: ¿el CVL nombra al fabricante, el producto y las referencias del trámite? (lo pide el formato; no es uno de los 5 criterios).
+    Si el texto es de un OCR (o hay páginas sin texto), que algo no aparezca no prueba que el documento no lo diga: queda «por revisar», no «no cumple»."""
     out: List[dict] = []
     if not esperado:
         return out
     alnum = info.todo_alnum if info is not None and info.con_texto else ""
+    canon = info.todo_canon if info is not None and info.hay_ocr else ""
+    incompleto = info is not None and (info.hay_ocr or any(not info.pagina_tiene_texto(i + 1) for i in range(info.n_paginas)))
+    con_ocr = info is not None and info.hay_ocr
     for etiqueta, clave, lista in (("Fabricante", "fabricante", c.get("fabricantes", [])), ("Producto", "producto", c.get("productos", []))):
         buscado = _s(esperado.get(clave))
         if not buscado:
             continue
-        r = _cubre(buscado, lista, alnum)
+        r = _cubre(buscado, lista, alnum, texto_canon=canon)
+        if r is False and incompleto:
+            out.append({"que": etiqueta, "buscado": buscado, "estado": REV,
+                        "detalle": ("No lo encontré entre lo que leyó la IA ni en el texto del OCR (el OCR puede fallar): búscalo en el documento." if con_ocr else
+                                    "No lo encontré entre lo que leyó la IA ni en las páginas con texto, y hay páginas sin texto: búscalo en el documento.")})
+            continue
         out.append({"que": etiqueta, "buscado": buscado, "estado": OK if r else (REV if r is None else MAL),
                     "detalle": "Aparece en el CVL." if r else ("No se pudo comprobar." if r is None else "No lo encontré en el CVL.")})
     refs = [x for x in (esperado.get("referencias") or []) if _s(x)]
     for r in refs:
-        a = _alnum(r)
-        if len(a) < 3:
+        if len(_alnum(r)) < 3:
             continue
-        en_lista = any(_alnum(x) == a or a in _alnum(x) for x in c.get("referencias", []))
-        en_texto = bool(alnum) and a in alnum
-        if en_lista or en_texto:
-            out.append({"que": "Referencia", "buscado": r, "estado": OK, "detalle": "Aparece en el CVL."})
-        elif alnum or c.get("referencias"):
+        en_lista = _ref_en_lista(r, list(c.get("referencias", [])) + list(c.get("productos", [])))
+        donde, pag = ref_en_texto(r, info)
+        if en_lista or donde == "si":
+            if donde == "si" and info is not None and info.es_ocr(pag):
+                det = f"Aparece en el CVL (la encontré en el texto del OCR, pág. {pag})."
+            else:
+                det = "Aparece en el CVL." + (f" (pág. {pag})" if donde == "si" else "")
+            out.append({"que": "Referencia", "buscado": r, "estado": OK, "detalle": det})
+        elif donde == "no":
             out.append({"que": "Referencia", "buscado": r, "estado": MAL, "detalle": "No la encontré en el CVL."})
-        else:
-            out.append({"que": "Referencia", "buscado": r, "estado": REV, "detalle": "No se pudo comprobar (el PDF no tiene texto y la IA no leyó referencias)."})
+        elif donde == "quiza_no":
+            out.append({"que": "Referencia", "buscado": r, "estado": REV,
+                        "detalle": ("No la encontré en el texto del OCR ni entre lo que leyó la IA (el OCR puede fallar): búscala en el documento." if con_ocr else
+                                    "No la encontré entre lo que leyó la IA ni en las páginas con texto, y hay páginas sin texto: búscala en el documento.")})
+        else:                                                              # el PDF no tiene ningún texto con qué comprobarla
+            motivo = f" ({info.ocr_detalle})" if info is not None and info.ocr_estado in ("no_disponible", "fallo") and info.ocr_detalle else ""
+            if c.get("referencias") or c.get("productos"):
+                det = "No estaba entre lo que leyó la IA y el PDF no tiene texto para comprobarla (la lista de la IA puede estar incompleta): búscala en el documento." + motivo
+            else:
+                det = "No se pudo comprobar (el PDF no tiene texto y la IA no leyó referencias)." + motivo
+            out.append({"que": "Referencia", "buscado": r, "estado": REV, "detalle": det})
     return out
 
 
@@ -759,17 +973,18 @@ class Lectura:
     verificacion: Dict[str, Optional[bool]] = field(default_factory=dict)
     info: Optional[InfoPDF] = None
     lectura: dict = field(default_factory=dict)
+    discrepancias: List[dict] = field(default_factory=list)   # datos en los que dos lectores de IA no coincidieron (doble lectura)
     error: str = ""
 
 
 def _error(msg: str, hash_pdf: str = "", info: Optional[InfoPDF] = None) -> ResultadoCVL:
     r = ResultadoCVL(veredicto=REVISAR, error=msg, hash_pdf=hash_pdf, hoy=hoy_bogota().isoformat())
     if info is not None:
-        r.lectura = {"n_paginas": info.n_paginas, "con_texto": info.con_texto}
+        r.lectura = {"n_paginas": info.n_paginas, "con_texto": info.con_texto_propio}
     return r
 
 
-def leer_cvl(pdf_bytes: bytes, ia: Callable[[str, str, Optional[bytes]], str]) -> Lectura:
+def leer_cvl(pdf_bytes: bytes, ia: Callable[[str, str, Optional[bytes]], str], ia_fuerte: Optional[Callable[[str, str, Optional[bytes]], str]] = None) -> Lectura:
     """Lee el PDF, le pide a la IA los datos y comprueba las citas contra el texto del PDF. Si algo falla, `error` dice qué."""
     h = hashlib.sha256(pdf_bytes or b"").hexdigest()[:16]
     lec = Lectura(hash_pdf=h)
@@ -781,7 +996,7 @@ def leer_cvl(pdf_bytes: bytes, ia: Callable[[str, str, Optional[bytes]], str]) -
         return lec
     info = leer_pdf(pdf_bytes)
     lec.info = info
-    lec.lectura = {"n_paginas": info.n_paginas, "con_texto": info.con_texto}
+    lec.lectura = datos_lectura(info)
     if info.error:
         lec.error = info.error
         return lec
@@ -791,6 +1006,7 @@ def leer_cvl(pdf_bytes: bytes, ia: Callable[[str, str, Optional[bytes]], str]) -
     if info.n_paginas > MAX_PAGINAS:
         lec.error = f"El PDF tiene {info.n_paginas} páginas: un CVL con su apostille son pocas. Sube solo las páginas del CVL y del apostille."
         return lec
+    ocr = lanzar_ocr(pdf_bytes, info)                  # las páginas que son imagen se pasan por OCR mientras la IA lee
     crudo, ultimo = None, ""
     for _ in (1, 2):
         try:
@@ -806,9 +1022,15 @@ def leer_cvl(pdf_bytes: bytes, ia: Callable[[str, str, Optional[bytes]], str]) -
     if crudo is None:
         lec.error = f"{ultimo} Vuelve a intentarlo."
         return lec
+    completar_ocr(info, ocr)
+    lec.lectura = datos_lectura(info)
+    mensaje = construir_mensaje(info)
     lec.campos = normalizar_extraccion(crudo)
+    lec.discrepancias = ncr.revisar_texto(lec.campos, info, ncr.REGLAS_CVL)
+    lec.campos, lec.discrepancias, nota = ncr.escalar(lec.campos, lec.discrepancias, info, ncr.REGLAS_CVL, normalizar_extraccion, extraer_json, ia_fuerte,
+                                                      PROMPT_SISTEMA, mensaje, pdf_bytes)
+    lec.lectura.update(nota)
     lec.verificacion = verificar_citas(lec.campos, info)
-    lec.lectura["modo"] = "texto + imagen" if info.con_texto else "solo imagen (escaneado)"
     return lec
 
 
@@ -838,13 +1060,15 @@ def evaluar_lectura(lec: Lectura, hoy: Optional[datetime.date] = None, esperado:
     res.hash_pdf, res.lectura = lec.hash_pdf, dict(lec.lectura)
     if corregido or confirmado:
         res.lectura["corregido"] = True
+    if not confirmado:                                   # lo que la persona corrigió o confirmó ya no cuenta como «no coinciden»
+        ncr.aplicar_discrepancias(res, [d for d in lec.discrepancias if d["campo"] not in (ediciones or {})])
     return res
 
 
 def analizar_cvl(pdf_bytes: bytes, ia: Callable[[str, str, Optional[bytes]], str], hoy: Optional[datetime.date] = None,
-                 esperado: Optional[dict] = None) -> ResultadoCVL:
+                 esperado: Optional[dict] = None, ia_fuerte: Optional[Callable[[str, str, Optional[bytes]], str]] = None) -> ResultadoCVL:
     """Lectura + reglas de una sola vez. Nunca devuelve «SIRVE» si algo falló: un error de lectura sale como «REVISAR» con el motivo."""
-    return evaluar_lectura(leer_cvl(pdf_bytes, ia), hoy, esperado)
+    return evaluar_lectura(leer_cvl(pdf_bytes, ia, ia_fuerte), hoy, esperado)
 
 
 def reevaluar(res: ResultadoCVL, cambios: dict, hoy: Optional[datetime.date] = None, esperado: Optional[dict] = None,

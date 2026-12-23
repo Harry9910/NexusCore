@@ -8,3 +8,5 @@ gspread
 oauth2client
 selenium
 pypdf
+pypdfium2
+Pillow

@@ -6,7 +6,7 @@ Organigrama (cada uno recibe lo que le pasa el de arriba):
     Tú (gerente general)
      └─ 🗂️ Mesa de trámite ......... «gerente de asuntos regulatorios»: qué hojas del FM007 y qué anexos aplican a cada trámite
          └─ ⚖️ Agente de riesgo .... según el riesgo, qué numerales corren (y cuáles no)
-             └─ 📄 Agentes de documento ... uno por tipo de documento (hoy: CVL); cada uno con sus parámetros
+             └─ 📄 Agentes de documento ... uno por tipo de documento (hoy: CVL, Cámara de Comercio y CCAA); cada uno con sus parámetros
     Estándar Semántico:  🧪 siete revisores independientes del archivo de códigos (formato, coherencia, vocabulario, fuentes, GMDN, completitud, auditor)
 
 Los interruptores se guardan en una hoja de Google («Agentes», solo se agregan filas: queda quién cambió qué y cuándo) y las corridas y
@@ -139,6 +139,36 @@ REGLAS_CVL = (
     "Opcional: comprueba que el CVL nombre el fabricante, el producto y las referencias del trámite (lo pide el formato).",
 )
 
+REGLAS_ERL = (
+    "1. Es un certificado de existencia y representación legal (si es solo de matrícula mercantil queda «por revisar»).",
+    "2. Lo expide la Cámara de Comercio de Colombia o, si la empresa es extranjera, la autoridad competente de su país. Nunca la propia empresa.",
+    "3. Trae fecha de expedición, «sí o sí»: sin ella no sirve. Si la IA no la encuentra, el programa la busca también en el texto del PDF.",
+    "4. Es reciente: las de Colombia valen hasta 60 días desde la expedición (es un parámetro: el código de verificación dura ese tiempo y el INVIMA la valida "
+    "en el RUES); las de otro país valen 1 año si no declaran otra vigencia (art. 44, Decreto 4725 de 2005).",
+    "5. Trae código de verificación (cámaras de Colombia).",
+    "6. Si es de otro país, está apostillado.",
+    "7. La empresa figura como activa (cancelada o disuelta no sirve; en liquidación queda «por revisar»).",
+    "Opcional: la razón social y el NIT son los del trámite (el NIT se compara sin el dígito de verificación).",
+    "Con titular colombiano basta la cámara de comercio; con titular extranjero piden además la prueba de existencia del titular y del fabricante, emitida en su país.",
+    "La IA solo lee y cita; el veredicto lo dan estas reglas. Si el PDF tiene texto, cada cita se busca literalmente en él.",
+    "Lo que no se puede leer queda en «REVISAR»: nunca se supone. El idioma no cuenta (las traducciones se hacen al final).",
+)
+
+REGLAS_CCAA = (
+    "1. Es un CCAA (o un certificado de BPM / de condiciones técnico-sanitarias, que el anexo 7 también acepta).",
+    "2. Lo expide el INVIMA. Si lo emite la propia empresa no sirve.",
+    "3. Está vigente a la fecha de revisión. Con fecha de vencimiento se compara con ella; con «5 años contados a partir de la ejecutoria» se cuenta desde la "
+    "expedición (la ejecutoria nunca es antes, así que es un piso seguro); si no dice nada, los certificados valen 5 años (Decreto 4725 de 2005, arts. 8–15). "
+    "Un CCAA que venció por fecha escrita no sirve; si solo venció por conteo queda «por revisar», porque la ejecutoria no está en el PDF.",
+    "Opcional: cubre la línea del trámite (dispositivos médicos, equipos biomédicos de tecnología no controlada o controlada). Si no la cubre queda «por revisar»: "
+    "sirve solo si se aporta el radicado de la notificación de línea nueva al INVIMA.",
+    "Opcional: las condiciones de almacenamiento (ambiente, refrigerado, congelado) sirven para el producto.",
+    "Opcional: es de la empresa del trámite (razón social y NIT).",
+    "Del CCAA solo se usa el director técnico en el formulario; la fecha y el radicado del CCAA se dejan en blanco.",
+    "La IA solo lee y cita; el veredicto lo dan estas reglas. Si el PDF tiene texto, cada cita se busca literalmente en él.",
+    "Lo que no se puede leer queda en «REVISAR»: nunca se supone. El idioma no cuenta (las traducciones se hacen al final).",
+)
+
 
 def _revisores_calidad() -> List[Tuple[str, str, str]]:
     try:
@@ -162,6 +192,14 @@ def _construir_registro() -> List[Agente]:
                "Revisa un CVL con tus 5 criterios y dice SIRVE, NO SIRVE o REVISAR, solo con el porqué.",
                REGLAS_CVL, ("mesa", "riesgo"),
                "Los CVL se revisan a mano: el plan lo sigue pidiendo, pero no hay revisión automática.", usa_ia=True, numerales="DM 4 · EB 4"),
+        Agente("erl", "🏛️ Cámara de Comercio — Existencia y Representación Legal", G_DOCUMENTO,
+               "Revisa la cámara de comercio (o su equivalente en otro país): que traiga fecha de expedición, que sea reciente y que la empresa esté activa.",
+               REGLAS_ERL, ("mesa", "riesgo"),
+               "Las cámaras de comercio se revisan a mano: el plan las sigue pidiendo, pero no hay revisión automática.", usa_ia=True, numerales="DM 6 · EB 6"),
+        Agente("ccaa", "🏭 CCAA — Capacidad de Almacenamiento y Acondicionamiento", G_DOCUMENTO,
+               "Revisa el CCAA (o BPM / condiciones técnico-sanitarias): que lo expida el INVIMA, que esté vigente y, si lo dices, que cubra la línea del trámite.",
+               REGLAS_CCAA, ("mesa", "riesgo"),
+               "Los CCAA se revisan a mano: el plan los sigue pidiendo, pero no hay revisión automática.", usa_ia=True, numerales="DM 7 · EB 7"),
     ]
     # documentos que todavía no tienen agente: salen de los anexos del propio formulario
     vistos: Dict[str, dict] = {}
@@ -170,7 +208,7 @@ def _construir_registro() -> List[Agente]:
             d = vistos.setdefault(a["sigla"], {"titulo": a["titulo"], "DM": [], "EB": []})
             d[fam].append(a["n"])
     for sigla, d in vistos.items():
-        if sigla == "CVL":
+        if _slug(sigla) in {a.clave for a in ag}:                       # ya tiene su agente construido (CVL, ERL, CCAA…)
             continue
         num = " · ".join(f"{fam} {_rangos(d[fam])}" for fam in ("DM", "EB") if d[fam])
         ag.append(Agente(_slug(sigla), f"📄 {d['titulo']}", G_DOCUMENTO, "Todavía no existe: se construye cuando definamos sus criterios.", (),
