@@ -251,14 +251,24 @@ ENC_EVENTOS = ["Fecha", "Usuario", "Agente", "Tipo", "Id", "Resultado", "Detalle
 HOJA_ESTADOS, HOJA_EVENTOS = "Agentes", "AgentesLog"
 
 
+def clave_usuario(usuario) -> str:
+    """Cómo se compara el nombre de un usuario (sin mayúsculas ni espacios de más)."""
+    return str(usuario or "").strip().lower()
+
+
 class Persistencia:
-    """Dónde se guardan los interruptores y el historial. `aviso` dice algo cuando se está trabajando solo en memoria."""
+    """Dónde se guardan los interruptores y el historial. `aviso` dice algo cuando se está trabajando solo en memoria.
+    Los interruptores son de cada usuario: cada quien enciende o apaga a los agentes para su propia cuenta."""
     aviso: str = ""
 
-    def leer_estados(self) -> Dict[str, bool]:
+    def leer_estados(self, usuario: str = "") -> Dict[str, bool]:
         raise NotImplementedError
 
     def guardar_estado(self, clave: str, activo: bool, usuario: str) -> None:
+        raise NotImplementedError
+
+    def leer_apagados(self) -> List[dict]:
+        """Para el administrador: lo que cada usuario tiene apagado hoy -> [{usuario, agente, fecha}]."""
         raise NotImplementedError
 
     def registrar(self, evento: dict) -> None:
@@ -270,14 +280,17 @@ class Persistencia:
 
 class PersistenciaMemoria(Persistencia):
     def __init__(self):
-        self._estados: Dict[str, bool] = {}
+        self._estados: Dict[str, Dict[str, Tuple[bool, str, str]]] = {}     # usuario -> agente -> (activo, fecha, nombre del usuario como lo escribió)
         self._eventos: List[dict] = []
 
-    def leer_estados(self):
-        return dict(self._estados)
+    def leer_estados(self, usuario=""):
+        return {k: v[0] for k, v in self._estados.get(clave_usuario(usuario), {}).items()}
 
     def guardar_estado(self, clave, activo, usuario):
-        self._estados[clave] = bool(activo)
+        self._estados.setdefault(clave_usuario(usuario), {})[clave] = (bool(activo), ahora_texto(), str(usuario or ""))
+
+    def leer_apagados(self):
+        return [{"usuario": v[2], "agente": a, "fecha": v[1]} for u, d in self._estados.items() for a, v in d.items() if not v[0]]
 
     def registrar(self, evento):
         self._eventos.append(dict(evento))
@@ -288,21 +301,33 @@ class PersistenciaMemoria(Persistencia):
 
 class PersistenciaSheets(Persistencia):
     """Hojas de Google: `obtener_hoja(nombre, encabezados)` devuelve (y crea si falta) la hoja, como `_obtener_o_crear_hoja` de la app.
-    Solo se agregan filas: el estado vigente de un agente es su fila más reciente."""
+    Solo se agregan filas: el estado vigente de un agente para un usuario es SU fila más reciente (la columna «Usuario» dice de quién es)."""
 
     def __init__(self, obtener_hoja: Callable):
         self._obtener = obtener_hoja
 
-    def leer_estados(self):
-        filas = self._obtener(HOJA_ESTADOS, ENC_ESTADOS).get_all_values()[1:]
+    def _filas_estados(self):
+        for f in self._obtener(HOJA_ESTADOS, ENC_ESTADOS).get_all_values()[1:]:
+            f = list(f) + [""] * (4 - len(f))
+            if f[1].strip():
+                yield f
+
+    def leer_estados(self, usuario=""):
+        u = clave_usuario(usuario)
         est: Dict[str, bool] = {}
-        for f in filas:
-            if len(f) >= 3 and f[1].strip():
+        for f in self._filas_estados():
+            if clave_usuario(f[3]) == u:
                 est[f[1].strip()] = f[2].strip().upper() == "TRUE"
         return est
 
     def guardar_estado(self, clave, activo, usuario):
         self._obtener(HOJA_ESTADOS, ENC_ESTADOS).append_row([ahora_texto(), clave, "TRUE" if activo else "FALSE", usuario or ""], value_input_option="RAW")
+
+    def leer_apagados(self):
+        ultimo: Dict[Tuple[str, str], Tuple[bool, str, str]] = {}
+        for f in self._filas_estados():
+            ultimo[(clave_usuario(f[3]), f[1].strip())] = (f[2].strip().upper() == "TRUE", f[0], f[3].strip())
+        return [{"usuario": v[2], "agente": a, "fecha": v[1]} for (u, a), v in ultimo.items() if not v[0] and u]
 
     def registrar(self, e):
         self._obtener(HOJA_EVENTOS, ENC_EVENTOS).append_row(
@@ -327,7 +352,7 @@ class PersistenciaConRespaldo(Persistencia):
         self.principal, self.respaldo = principal, PersistenciaMemoria()
         self.espera, self._reloj, self._hasta = espera, reloj, 0.0
         self._pendientes: List[Tuple[Callable, tuple]] = []
-        self._ultimo: Dict[str, bool] = {}          # últimos interruptores conocidos (de la hoja o cambiados en esta sesión)
+        self._ultimo: Dict[str, Dict[str, bool]] = {}   # por usuario: últimos interruptores conocidos (de la hoja o cambiados en esta sesión)
         self.aviso = ""
 
     def _intentar(self, f, *a):
@@ -351,18 +376,23 @@ class PersistenciaConRespaldo(Persistencia):
         if len(self._pendientes) < self.MAX_PENDIENTES:
             self._pendientes.append((f, a))
 
-    def leer_estados(self):
-        ok, r = self._intentar(self.principal.leer_estados)
+    def leer_estados(self, usuario=""):
+        u = clave_usuario(usuario)
+        ok, r = self._intentar(self.principal.leer_estados, usuario)
         if ok:
-            self._ultimo = dict(r)
+            self._ultimo[u] = dict(r)
             return r
-        return dict(self._ultimo)
+        return dict(self._ultimo.get(u, {}))
 
     def guardar_estado(self, clave, activo, usuario):
-        self._ultimo[clave] = bool(activo)
+        self._ultimo.setdefault(clave_usuario(usuario), {})[clave] = bool(activo)
         ok, _ = self._intentar(self.principal.guardar_estado, clave, activo, usuario)
         if not ok:
             self._encolar(self.principal.guardar_estado, clave, activo, usuario)
+
+    def leer_apagados(self):
+        ok, r = self._intentar(self.principal.leer_apagados)
+        return r if ok else []
 
     def registrar(self, evento):
         self.respaldo.registrar(evento)
@@ -383,42 +413,46 @@ def crear_persistencia(obtener_hoja: Optional[Callable] = None) -> Persistencia:
 #  Estado dentro de la sesión (`ss` es st.session_state o cualquier diccionario)
 # =============================================================================================
 KEY_ESTADO, KEY_PERS, KEY_STATS = "_ag_estado", "_ag_pers", "_ag_stats"
-TTL_ESTADOS = 300.0     # los interruptores se vuelven a leer de la hoja cada 5 minutos (así lo que cambia el administrador llega a los demás)
+TTL_ESTADOS = 300.0     # los interruptores se vuelven a leer de la hoja cada 5 minutos (por si el mismo usuario los cambió desde otro equipo)
 TTL_STATS = 120.0
 
 
 def preparar_sesion(ss, fabrica: Optional[Callable[[], Persistencia]] = None, reloj: Callable[[], float] = time.time, ttl: float = TTL_ESTADOS,
-                    forzar: bool = False) -> Persistencia:
-    """Crea (la primera vez) el acceso a la hoja y carga los interruptores guardados. Nunca lanza."""
+                    forzar: bool = False, usuario: str = "") -> Persistencia:
+    """Crea (la primera vez) el acceso a la hoja y carga los interruptores guardados DE ESTE USUARIO. Si en la misma sesión entra otra persona,
+    se cargan los de ella al instante (nunca se heredan los de quien estaba antes). Nunca lanza."""
     try:
+        u = clave_usuario(usuario)
         pers = ss.get(KEY_PERS)
         if pers is None:
             pers = fabrica() if fabrica else PersistenciaMemoria()
             ss[KEY_PERS] = pers
         est = ss.get(KEY_ESTADO)
-        if forzar or est is None or reloj() - est["t"] > ttl:
+        otro_usuario = est is not None and est.get("u", "") != u
+        if forzar or est is None or otro_usuario or reloj() - est["t"] > ttl:
             try:
-                nuevos = pers.leer_estados()
+                nuevos = pers.leer_estados(usuario)
             except Exception:                                             # noqa: BLE001
                 nuevos = None
-            previos = est["valores"] if est else {}
-            ss[KEY_ESTADO] = {"valores": nuevos if nuevos is not None else previos, "t": reloj(),
-                              "ver": (est["ver"] if est else 0) + (1 if nuevos is not None and nuevos != previos else 0)}
+            previos = {} if (est is None or otro_usuario) else est["valores"]
+            cambio = (nuevos is not None and nuevos != previos) or otro_usuario
+            ss[KEY_ESTADO] = {"valores": nuevos if nuevos is not None else previos, "t": reloj(), "u": u,
+                              "ver": (est["ver"] if est else 0) + (1 if cambio else 0)}
         return pers
     except Exception:                                                     # noqa: BLE001
         return PersistenciaMemoria()
 
 
-def _asegurar(ss) -> None:
+def _asegurar(ss, usuario: str = "") -> None:
     """Garantiza que existan el acceso a la hoja y el diccionario de interruptores, sin leer nada de la hoja."""
     if ss.get(KEY_PERS) is None:
         ss[KEY_PERS] = PersistenciaMemoria()
     if ss.get(KEY_ESTADO) is None:
-        ss[KEY_ESTADO] = {"valores": {}, "t": 0.0, "ver": 0}
+        ss[KEY_ESTADO] = {"valores": {}, "t": 0.0, "u": clave_usuario(usuario), "ver": 0}
 
 
 def estados(ss) -> Dict[str, bool]:
-    """Interruptor de cada agente: lo guardado, o el valor por defecto (los construidos encendidos, los planeados apagados)."""
+    """Interruptor de cada agente PARA EL USUARIO ACTUAL: lo que guardó, o el valor por defecto (los construidos encendidos, los planeados apagados)."""
     guardado = (ss.get(KEY_ESTADO) or {}).get("valores", {})
     res = {}
     for a in registro():
@@ -435,19 +469,30 @@ def activo(ss, clave: str) -> bool:
 
 
 def cambiar_estado(ss, clave: str, valor: bool, usuario: str = "") -> bool:
-    """Enciende o apaga un agente. Devuelve False si no se puede (no existe, es fijo o todavía no está construido)."""
+    """Enciende o apaga un agente para `usuario` (cada persona maneja los suyos). Devuelve False si no se puede (no existe, es fijo o no está construido)."""
     a = agente(clave)
     if a is None or a.fijo or not a.construido:
         return False
-    _asegurar(ss)
+    _asegurar(ss, usuario)
     cur = ss[KEY_ESTADO]
-    ss[KEY_ESTADO] = {"valores": {**cur["valores"], clave: bool(valor)}, "t": cur["t"], "ver": cur["ver"] + 1}
+    ss[KEY_ESTADO] = {"valores": {**cur["valores"], clave: bool(valor)}, "t": cur["t"], "u": cur.get("u", clave_usuario(usuario)), "ver": cur["ver"] + 1}
     try:
         ss[KEY_PERS].guardar_estado(clave, bool(valor), usuario)
     except Exception:                                                     # noqa: BLE001 — guardar es un extra: la pantalla sigue
         pass
     ss.pop(KEY_STATS, None)
     return True
+
+
+def apagados_por_usuario(ss) -> List[dict]:
+    """Para el administrador: qué agentes tiene apagados cada usuario -> [{usuario, agente, fecha}] (vacío si no se puede leer)."""
+    try:
+        pers = ss.get(KEY_PERS)
+        filas = pers.leer_apagados() if pers is not None else []
+    except Exception:                                                     # noqa: BLE001
+        return []
+    vivos = {a.clave for a in registro() if a.construido and not a.fijo}
+    return sorted((f for f in filas if f.get("agente") in vivos), key=lambda f: (clave_usuario(f.get("usuario")), f.get("agente", "")))
 
 
 def aviso_persistencia(ss) -> str:

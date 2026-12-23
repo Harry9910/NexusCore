@@ -249,7 +249,7 @@ def numero_en_pdf(numero, info: Optional[InfoPDF]) -> Optional[bool]:
     d = re.sub(r"\D", "", str(numero or ""))
     if len(d) < 5 or info is None or not info.con_texto:
         return None
-    pat = re.compile(r"(?<!\d)" + r"[.\-\s,]?".join(d) + r"(?!\d)")
+    pat = re.compile(r"(?<!\d)" + r"[.\-\s,]{0,3}".join(d) + r"(?!\d)")        # hasta 3 separadores: «900.179.351 - 4» trae espacio, guion y espacio
     for i, t in enumerate(info.paginas, 1):
         if not t:
             continue

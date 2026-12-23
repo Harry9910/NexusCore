@@ -157,7 +157,8 @@ GRUPOS_CITA = {"emisor": ("emisor_cita", "emisor_pagina"), "expedicion": ("exped
                "empresa": ("empresa_cita", "empresa_pagina"), "productos": ("productos_cita", "productos_pagina"), "condiciones": ("condiciones_cita", "condiciones_pagina")}
 
 _PAT_HASTA = r"vigente\s+hasta(?:\s+el)?|vigencia\s+hasta(?:\s+el)?|v[aá]lid[oa]\s+hasta(?:\s+el)?|valid\s+until|fecha\s+de\s+vencimiento"
-_PAT_EXPEDICION = r"fecha\s+(?:de\s+)?expedici[oó]n|fecha\s+de\s+emisi[oó]n|expedid[oa]\s+(?:el|en)|date\s+of\s+issue"
+# OJO: el encabezado del formato del INVIMA trae «Versión: 07  Fecha de Emisión: 2024-09-13»: es la fecha del FORMATO, no la del certificado; por eso no se busca «fecha de emisión»
+_PAT_EXPEDICION = r"fecha\s+(?:de\s+)?expedici[oó]n|expedid[oa]\s+(?:el|en)|date\s+of\s+issue"
 
 
 def enriquecer(c: dict, info: InfoPDF) -> Dict[str, Optional[bool]]:
@@ -225,6 +226,9 @@ def _c_emisor(c: dict, ver: dict) -> Criterio:
     if tipo == "invima":
         if ver.get("emisor") is False:
             return Criterio(n, nombre, REV, f"Lo expide «{quien}», pero no encontré esa frase en el texto del PDF: confírmalo en la página {pag or '—'}.", pag)
+        if not c.get("numero") and c.get("expedicion_fecha") is None:
+            return Criterio(n, nombre, REV, f"Lo expide «{quien}», pero no trae número de certificado ni fecha de expedición (el espacio «CERTIFICADO NO. / FECHA» está vacío o "
+                                            "no se lee): confirma que es el certificado final expedido por el INVIMA.", pag)
         return Criterio(n, nombre, OK, f"Lo expide «{quien}».", pag)
     if tipo == "la_propia_empresa":
         return Criterio(n, nombre, MAL, f"Lo emite la propia empresa («{quien}»): el CCAA lo expide el INVIMA.", pag)

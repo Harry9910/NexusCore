@@ -534,14 +534,14 @@ def _preparar_agentes(ctx: dict):
     """Carga los interruptores del panel de agentes (si ese módulo no está o falla, todos los revisores siguen encendidos)."""
     try:
         import nexus_agentes as na
-        na.preparar_sesion(st.session_state, lambda: na.crear_persistencia(ctx.get("obtener_o_crear_hoja")))
+        na.preparar_sesion(st.session_state, lambda: na.crear_persistencia(ctx.get("obtener_o_crear_hoja")), usuario=ctx.get("usuario", ""))
     except Exception:
         pass
 
 
 def _equipo_calidad():
     """Qué corre hoy según el panel de agentes: (lista para revisar_tabla o None si corren todos, ¿auditor encendido?, claves apagadas).
-    Ante cualquier duda corre todo: apagar un control es siempre una decisión explícita del administrador."""
+    Ante cualquier duda corre todo: apagar un control es siempre una decisión explícita de quien trabaja (cada usuario maneja los suyos)."""
     try:
         import nexus_agentes as na
         activos, auditor = na.calidad_activos(st.session_state)
@@ -557,7 +557,7 @@ def _aviso_apagados(apagados, donde: str):
         return
     import nexus_calidad as nq
     nombres = ", ".join(nq.NOMBRE_AGENTE.get(k, k) for k in apagados)
-    st.warning(f"⏸ Hay controles apagados por el administrador ({nombres}). {donde}")
+    st.warning(f"⏸ Tienes controles apagados en «🤖 Equipo de agentes» ({nombres}). {donde}")
 
 
 def _caras_equipo(estados: dict) -> str:
@@ -610,7 +610,7 @@ def _paso_calidad():
         st.warning("La tabla cambió después de la última revisión: vuelve a ejecutarla para ver el estado real.")
     apagados_h = tuple(ss.get("cod_h_apagados", ()))
     if apagados_h != apagados:
-        st.warning("El administrador cambió qué controles están encendidos desde la última revisión: vuelve a ejecutarla para ver el estado real.")
+        st.warning("Cambió qué controles tienes encendidos desde la última revisión: vuelve a ejecutarla para ver el estado real.")
     equipo = nq.conteo_por_agente(h, apagados=apagados_h)
     resumen = nq.resumen_por_registro(ss["cod_tabla"], h)
     n_err = int(equipo["Errores"].sum())
@@ -849,6 +849,83 @@ def _hay_gemini(ctx, hay) -> bool:
     return hay("gemini", "api_key") or hay("GEMINI_API_KEY")
 
 
+# ---------------------------------------------------------------------------------------------
+#  Prueba de los modelos de Gemini que leen documentos (con la llave real de quien la corre)
+# ---------------------------------------------------------------------------------------------
+PRUEBA_GEMINI_ESPERADO = {"numero": "CVL-2026-07421", "fecha_iso": "2026-03-14", "firmante": "María Pérez Suárez", "vigencia_declarada": False}
+PRUEBA_GEMINI_SISTEMA = ("Eres un lector de documentos. Devuelve SOLO un objeto JSON con las claves pedidas. "
+                         "Copia los datos tal como están escritos en el documento. Si algo no aparece escrito, no lo inventes.")
+PRUEBA_GEMINI_PEDIDO = ('Del documento adjunto devuelve este JSON: {"numero": <número de documento, tal cual>, "fecha_iso": <fecha de expedición como AAAA-MM-DD>, '
+                        '"firmante": <nombre completo de quien firma, con sus tildes>, "vigencia_declarada": <true solo si el documento dice por cuánto tiempo vale; '
+                        "si no lo dice, false>}")
+
+
+def pdf_prueba_gemini() -> bytes:
+    """Un PDF de una página con datos conocidos (de él se sabe qué debe leer cada modelo). Está hecho a mano, sin librerías externas."""
+    import nexus_dossier as nd
+    L = nd._Lienzo()
+    L.texto(60, 740, "CERTIFICADO DE PRUEBA NEXUSCORE", 18, "F2")
+    L.texto(60, 700, "Document number: CVL-2026-07421", 13)
+    L.texto(60, 676, "Issued on March 14, 2026, in Bogotá, Colombia.", 13)
+    L.texto(60, 652, "Signed by: María Pérez Suárez, Technical Director", 13)
+    L.texto(60, 600, "Este documento es solo una prueba del sistema.", 11, "F3")
+    return nd._pdf_raw([(612.0, 792.0, L.bytes())])
+
+
+def _norm_txt(t) -> str:
+    import unicodedata
+    return re.sub(r"\s+", " ", "".join(c for c in unicodedata.normalize("NFKD", str(t or "")) if not unicodedata.combining(c))).strip().casefold()
+
+
+def evaluar_lectura_prueba(texto: str) -> str:
+    """Compara lo que devolvió un modelo con lo esperado. «✅ …», «⚠️ …» (responde pero algo no cuadra) o «⛔ …» (no sirve para leer)."""
+    import json
+    try:
+        d = json.loads(texto)
+        if not isinstance(d, dict):
+            raise ValueError("no es un objeto")
+    except Exception:
+        return f"⚠️ Responde, pero no en JSON válido: «{str(texto)[:70]}»"
+    mal = []
+    for k, esperado in PRUEBA_GEMINI_ESPERADO.items():
+        v = d.get(k)
+        if isinstance(esperado, bool):
+            if v is not esperado:
+                mal.append(f"{k}: dijo {v!r}, debía ser {esperado!r}")
+        elif _norm_txt(v) != _norm_txt(esperado):
+            mal.append(f"{k}: leyó «{v}», debía ser «{esperado}»")
+        elif str(v).strip() != esperado:
+            mal.append(f"{k}: perdió las tildes o mayúsculas («{v}»)")
+    if not mal:
+        return "✅ Lee bien: número, fecha, nombre con tildes y no inventa lo que no está"
+    graves = [m for m in mal if "tildes" not in m]
+    return ("⛔ " if graves else "⚠️ ") + "; ".join(mal)
+
+
+def probar_modelos_gemini(llamar, modelos, reloj=time.time) -> list:
+    """Una consulta a cada modelo con la MISMA configuración con la que leen documentos (PDF adjunto, JSON garantizado, «pensar» poco, sin esperar cupo).
+    `llamar` es la función de Gemini de la app; `modelos` es [(papel, modelo)]. Nunca incluye la llave: solo el motivo del error."""
+    pdf = pdf_prueba_gemini()
+    filas = []
+    for papel, modelo in modelos:
+        t = reloj()
+        try:
+            texto = llamar(PRUEBA_GEMINI_SISTEMA, [{"role": "user", "content": PRUEBA_GEMINI_PEDIDO}], modelo=modelo, max_tokens=16384, pdf_bytes=pdf,
+                           timeout=90, json_mode=True, thinking_budget=2048, esperar_cupo=False)
+            estado = evaluar_lectura_prueba(texto)
+        except Exception as e:                                            # noqa: BLE001 — cada modelo se informa por separado
+            msg = re.sub(r"\s+", " ", str(e))
+            if "404" in msg or "not found" in msg.lower() or "no longer available" in msg.lower():
+                msg = "El modelo no existe o no está disponible para tu llave (404). " + msg[:120]
+            elif "429" in msg or "límite de uso" in msg:
+                msg = "Sin cupo por ahora (429): el programa pasaría al siguiente modelo. " + msg[:100]
+            elif "403" in msg or "API key" in msg:
+                msg = "La llave no tiene permiso o no es válida (403/400). " + msg[:120]
+            estado = "⛔ " + msg[:260]
+        filas.append({"Papel": papel, "Modelo": modelo, "Resultado": estado, "Tiempo": f"{reloj() - t:.1f} s"})
+    return filas
+
+
 def render_diagnostico(ctx: dict):
     """Pantalla de salud del sistema. Nunca muestra el valor de un secreto, solo si existe y si tiene pinta de válido."""
     import importlib
@@ -976,6 +1053,24 @@ def render_diagnostico(ctx: dict):
         ss["diag_res"] = res
     if ss.get("diag_res"):
         st.dataframe(pd.DataFrame(ss["diag_res"]), hide_index=True, use_container_width=True)
+
+    if ctx.get("gemini") and ctx.get("modelos_gemini"):
+        st.markdown("##### 🧪 Modelos de Gemini que leen los documentos")
+        st.caption("Cada modelo lee un PDF de prueba con datos conocidos (un número, una fecha en inglés, un nombre con tildes y algo que NO está escrito) y se compara con lo esperado. "
+                   "Son pocas consultas pequeñas. Muestra si el modelo existe en tu cuenta, si responde en JSON y si lee bien; nunca muestra tu llave.")
+        if st.button("🧪 Probar los modelos de Gemini", key="diag_btn_modelos", use_container_width=True):
+            with st.spinner("Probando cada modelo con un PDF de prueba…"):
+                ss["diag_modelos"] = probar_modelos_gemini(ctx["gemini"], list(ctx["modelos_gemini"]()))
+        if ss.get("diag_modelos"):
+            st.dataframe(pd.DataFrame(ss["diag_modelos"]), hide_index=True, use_container_width=True)
+            if all(f["Resultado"].startswith("⛔") for f in ss["diag_modelos"]):
+                st.error("Ningún modelo pudo leer el PDF de prueba: los agentes de documento devolverán «REVISAR» (nunca «SIRVE») hasta que se arregle. "
+                         "Revisa la llave en Secrets o los nombres de los modelos.")
+            elif any(f["Resultado"].startswith("⛔") for f in ss["diag_modelos"]):
+                st.warning("Algún modelo falló: el programa salta automáticamente al siguiente de la lista. Puedes cambiar los nombres en Secrets "
+                           "(`[gemini] modelos = \"a, b\"` y `modelo_fuerte = \"c\"`).")
+            else:
+                st.success("Todos los modelos leyeron bien el PDF de prueba.")
     st.caption("Los sitios de Corea (MFDS), GMDN Agency y datos.gov.co pueden bloquear servidores en la nube; para esos se dan los enlaces de consulta manual.")
 
 
@@ -1077,12 +1172,13 @@ def render_dossier_foliado(ctx: dict):
                               key="dos_solicitud")
     importador = c3.text_input("Importador / titular", value="", key="dos_importador")
     o1, o2, o3, o4 = st.columns(4)
-    pos = o1.selectbox("Posición del folio", ["Arriba a la derecha", "Abajo a la derecha", "Arriba a la izquierda", "Abajo a la izquierda"], key="dos_pos",
-                       help="La foliación formal se hace en la esquina superior derecha.")
+    pos = o1.selectbox("Posición del folio", ["Arriba a la derecha", "Abajo a la derecha", "Arriba a la izquierda", "Abajo a la izquierda"], index=1, key="dos_pos",
+                       help="Como en los dossier de Tree: el número solo, en un recuadro, abajo a la derecha.")
     tam = o2.selectbox("Tamaño de las separadoras", ["Carta", "A4"], key="dos_tam")
-    contar_sep = o3.checkbox("Las separadoras cuentan como folio", value=False, key="dos_contar_sep",
-                             help="Por defecto solo se foliaron las páginas de los documentos.")
-    sep_en_cortes = o4.checkbox("Incluir separadora en cada PDF de SOMETER", value=False, key="dos_sep_cortes")
+    contar_sep = o3.checkbox("Las separadoras cuentan como folio", value=True, key="dos_contar_sep",
+                             help="Así quedan los dossier de Tree: la separadora lleva folio y entra en el rango del anexo («Folios de este anexo: 135 – 136»).")
+    sep_en_cortes = o4.checkbox("Incluir separadora en cada PDF de SOMETER", value=True, key="dos_sep_cortes",
+                                help="Como en las carpetas SOMETER de Tree: cada PDF empieza con su hoja separadora.")
     mapa_pos = {"Arriba a la derecha": "sup_der", "Abajo a la derecha": "inf_der", "Arriba a la izquierda": "sup_izq", "Abajo a la izquierda": "inf_izq"}
 
     # ---------- armar

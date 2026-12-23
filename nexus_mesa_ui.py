@@ -3,13 +3,13 @@
 nexus_mesa_ui.py — Pantallas de NexusCore para la Mesa de trámite y el panel de agentes (Streamlit).
 
     render_mesa_tramite(ctx)    «🗂️ Mesa de trámite»: plan del trámite, FM007 recortado y revisión de documentos (agentes CVL, Cámara de Comercio y CCAA)
-    render_panel_agentes(ctx)   «🤖 Equipo de agentes» (lo ven todos los usuarios; solo el administrador enciende o apaga): quién es cada agente, su cara y cómo les ha ido
+    render_panel_agentes(ctx)   «🤖 Equipo de agentes» (lo ven todos los usuarios y cada uno enciende o apaga los suyos): quién es cada agente, su cara y cómo les ha ido
 
 `ctx` (lo entrega app.py; así este archivo no depende de nada de la app):
     usuario                  nombre de quien trabaja (para el historial)
     ia_leer                  función (system_prompt, mensaje, pdf_bytes) -> texto, que lee un PDF con la IA (Gemini)
     ia_leer_fuerte           (opcional) lo mismo con un modelo más fuerte: solo se usa cuando lo que leyó la IA no cuadra con el texto del PDF
-    es_admin                 True si quien trabaja es el administrador (único que puede encender o apagar agentes)
+    es_admin                 True si quien trabaja es el administrador (ve además qué tiene apagado cada usuario; encender o apagar agentes lo puede hacer cada quien)
     obtener_o_crear_hoja     función (nombre, encabezados) -> hoja de Google (para guardar interruptores e historial)
 
 Las caras (nexus_rostros.py) son opcionales: si ese archivo no está, la pantalla funciona igual, sin dibujos.
@@ -165,7 +165,7 @@ def _fabrica(ctx: dict):
 
 
 def _preparar(ctx: dict, forzar: bool = False):
-    return na.preparar_sesion(st.session_state, _fabrica(ctx), forzar=forzar)
+    return na.preparar_sesion(st.session_state, _fabrica(ctx), forzar=forzar, usuario=ctx.get("usuario", ""))
 
 
 def _valoracion(agente: str, id_corrida: str, clave: str, usuario: str, texto: str = "¿Qué tal salió?"):
@@ -199,10 +199,10 @@ def render_mesa_tramite(ctx: dict):
         st.markdown("<div class='ag-chips'>" + "".join(
             f"<span class='ag-chip{'' if est[a.clave] else ' off'}'>{_cara(a.clave, 'reposo' if est[a.clave] else 'apagado', 30)}{_esc(_quien(a.clave))}"
             f"<span style='color:#94a3b8'>· {_esc(_nombre_limpio(a.nombre).split(' — ')[0])}</span></span>" for a in equipo) + "</div>", unsafe_allow_html=True)
-        st.caption("Equipo de hoy (en gris y dormido = apagado por el administrador).")
+        st.caption("Equipo de hoy (en gris y dormido = lo apagaste tú en «🤖 Equipo de agentes»).")
     else:
         chips = [f"{'🟢' if est[a.clave] else '⚪'} {a.nombre}" for a in equipo]
-        st.caption("Equipo de hoy: " + "  ·  ".join(chips) + "  (⚪ = apagado por el administrador)")
+        st.caption("Equipo de hoy: " + "  ·  ".join(chips) + "  (⚪ = lo apagaste tú)")
     if na.aviso_persistencia(ss):
         st.caption("⚠️ " + na.aviso_persistencia(ss))
     t1, t2, t3 = st.tabs(["🧭 Plan del trámite", "✂️ FM007 recortado", "🔎 Revisar un documento"])
@@ -500,7 +500,7 @@ def _revisar_cvl(ctx: dict):
     ss = st.session_state
     usuario = ctx.get("usuario", "")
     if not na.activo(ss, "cvl"):
-        st.info("El agente CVL está apagado por el administrador. Mientras tanto, el CVL se revisa a mano con tus 5 criterios.")
+        st.info("El agente CVL está apagado en tu cuenta (lo enciendes en «🤖 Equipo de agentes»). Mientras tanto, el CVL se revisa a mano con tus 5 criterios.")
         return
     with st.expander("📜 Los 5 criterios del CVL", expanded=False):
         for r in na.agente("cvl").reglas:
@@ -602,7 +602,7 @@ def _revisar_documento(ctx: dict, espec: nd.Espec):
     usuario = ctx.get("usuario", "")
     clave, ag = espec.clave, na.agente(espec.clave)
     if not na.activo(ss, clave):
-        st.info(f"El agente «{ag.nombre}» está apagado por el administrador. Mientras tanto, este documento se revisa a mano con tus criterios.")
+        st.info(f"El agente «{ag.nombre}» está apagado en tu cuenta (lo enciendes en «🤖 Equipo de agentes»). Mientras tanto, este documento se revisa a mano con tus criterios.")
         return
     with st.expander(f"{espec.icono} Los criterios de este agente", expanded=False):
         for r in ag.reglas:
@@ -773,7 +773,10 @@ def _mostrar_resultado(h: str, nombre: str, reg: dict, res: ncv.ResultadoCVL, fe
                           else _si_no(c.get("apostille_presente")), res.verificacion.get("apostille_persona")),
                          ("Fabricantes · productos", f"{ncv.valor_legible(c.get('fabricantes'))} · {ncv.valor_legible(c.get('productos'))}", None),
                          ("Referencias", ncv.valor_legible(c.get("referencias")), None)]
-                st.dataframe(pd.DataFrame([{"Dato": a, "Lo que leyó": b, "Comprobación": _marca_ver(v, res.lectura) if v is not None or a in ("Quién lo expide", "Quién lo firma") else ""} for a, b, v in datos]),
+                if c.get("carta_presente"):                                                  # carta del Ministerio / agencia que respalda el CVL (p. ej. el «Certificate of Authorization» coreano)
+                    datos.insert(5, ("Carta de respaldo", f"pág. {c.get('carta_pagina') or '—'} · {c.get('carta_entidad') or '—'} · la firma: {c.get('carta_firmante') or '—'}"
+                                     + (f", {c['carta_cargo']}" if c.get("carta_cargo") else ""), res.verificacion.get("carta_firmante")))
+                st.dataframe(pd.DataFrame([{"Dato": a, "Lo que leyó": b, "Comprobación": _marca_ver(v, res.lectura) if v is not None or a in ("Quién lo expide", "Quién lo firma", "Carta de respaldo") else ""} for a, b, v in datos]),
                              hide_index=True, use_container_width=True)
                 if res.cobertura:
                     st.dataframe(pd.DataFrame([{"Lo que busca el trámite": x["que"], "Valor": x["buscado"], "En el CVL": f"{ncv.ICONO_ESTADO[x['estado']]} {x['detalle']}"} for x in res.cobertura]),
@@ -827,7 +830,7 @@ def _form_correccion(h: str, reg: dict, res: ncv.ResultadoCVL):
 
 
 # =============================================================================================
-#  Equipo de agentes (lo ven todos; solo el administrador enciende o apaga)
+#  Equipo de agentes (lo ven todos; cada usuario enciende o apaga los suyos)
 # =============================================================================================
 def _titulo_agente(a: na.Agente, corto: bool = True) -> str:
     """«Vera · CVL»: el nombre del personaje y la tarea del agente (sin emoji)."""
@@ -881,7 +884,7 @@ def _linea_estadisticas(s: dict | None) -> str:
     return " · ".join(partes)
 
 
-def _tarjeta_agente(a: na.Agente, est: dict, ver: int, stats: dict, usuario: str, es_admin: bool = False):
+def _tarjeta_agente(a: na.Agente, est: dict, ver: int, stats: dict, usuario: str):
     on = bool(est[a.clave])
     with _caja():
         cara = _cara(a.clave, "reposo" if on else "apagado", 72)
@@ -898,11 +901,9 @@ def _tarjeta_agente(a: na.Agente, est: dict, ver: int, stats: dict, usuario: str
         with c2:
             if a.fijo:
                 st.caption("No se apaga")
-            elif es_admin:
+            else:
                 k = f"ag_tg_{a.clave}_{ver}"
                 st.toggle("Encendido", value=on, key=k, on_change=_al_cambiar_interruptor, args=(a.clave, k, usuario))
-            else:
-                st.caption("Solo el administrador lo enciende o apaga")
         st.caption(_linea_estadisticas(stats.get(a.clave)))
         with st.expander("Cómo trabaja"):
             if a.recibe_de:
@@ -915,6 +916,14 @@ def _tarjeta_agente(a: na.Agente, est: dict, ver: int, stats: dict, usuario: str
                 st.markdown(f"**Si lo apagas:** {_md(a.si_se_apaga)}")
 
 
+def _tabla_apagados_por_usuario(ss) -> "pd.DataFrame":
+    filas = []
+    for f in na.apagados_por_usuario(ss):
+        a = na.agente(f["agente"])
+        filas.append({"Usuario": f["usuario"], "Agente apagado": _nombre_limpio(a.nombre) if a else f["agente"], "Desde": f["fecha"]})
+    return pd.DataFrame(filas, columns=["Usuario", "Agente apagado", "Desde"])
+
+
 def render_panel_agentes(ctx: dict):
     ss = st.session_state
     st.markdown(CSS, unsafe_allow_html=True)
@@ -923,8 +932,8 @@ def render_panel_agentes(ctx: dict):
     _preparar(ctx)
     st.markdown("<p style='color:#475569;'>Este es el equipo que trabaja en cada trámite: cada agente tiene su nombre, su cara y una sola tarea, y "
                 "<b>solo avisa</b>: ninguno cambia datos por su cuenta. "
-                + ("Como administrador, tú enciendes o apagas a cada uno. " if es_admin else "Solo el administrador los enciende o apaga. ")
-                + "Los cambios se guardan en la hoja de Google (con quién y cuándo) y llegan a los demás usuarios en pocos minutos.</p>", unsafe_allow_html=True)
+                "<b>Cada persona enciende o apaga los agentes para su propia cuenta</b>: lo que apagues tú no cambia lo que revisan ni lo que ven los demás. "
+                "Tus cambios se guardan en la hoja de Google (con tu usuario y la hora) y te acompañan en cualquier equipo donde entres.</p>", unsafe_allow_html=True)
     if na.aviso_persistencia(ss):
         st.warning(na.aviso_persistencia(ss))
     if st.button("🔄 Actualizar interruptores y estadísticas", key="ag_refrescar"):
@@ -932,6 +941,10 @@ def render_panel_agentes(ctx: dict):
         na.estadisticas(ss, forzar=True)
         st.rerun()
     est, ver, stats = na.estados(ss), na.version_estados(ss), na.estadisticas(ss)
+    apagados = [a for a in na.registro() if a.construido and not a.fijo and not est.get(a.clave, True)]
+    if apagados:
+        st.warning("⏸ Tienes apagado: " + ", ".join(_nombre_limpio(a.nombre) for a in apagados)
+                   + ". Mientras estén apagados no revisan tus trámites y los resultados lo dicen (nunca aparece un ✅ de algo que no corrió).")
     st.markdown(_organigrama_html(est), unsafe_allow_html=True)
     descripciones = {na.G_GERENCIA: "Define qué hojas y qué anexos aplican a cada trámite.", na.G_RIESGO: "Según el riesgo, decide qué numerales corren.",
                      na.G_DOCUMENTO: "Uno por tipo de documento, cada uno con sus parámetros.", na.G_CALIDAD: "Siete revisores independientes del archivo de códigos (Estándar Semántico)."}
@@ -940,7 +953,15 @@ def render_panel_agentes(ctx: dict):
         st.markdown(f"##### {na.NOMBRE_GRUPO[g]}")
         st.caption(descripciones[g])
         for a in ags:
-            _tarjeta_agente(a, est, ver, stats, usuario, es_admin)
+            _tarjeta_agente(a, est, ver, stats, usuario)
+    if es_admin:
+        with st.expander("👥 Qué tiene apagado cada persona (solo lo ve el administrador)"):
+            tabla = _tabla_apagados_por_usuario(ss)
+            if tabla.empty:
+                st.caption("Nadie tiene agentes apagados.")
+            else:
+                st.dataframe(tabla, hide_index=True, use_container_width=True)
+                st.caption("Cada quien maneja los suyos desde «🤖 Equipo de agentes»; los cambios quedan en la hoja «Agentes» de Google con usuario y hora.")
     por_construir = [a for a in na.registro() if not a.construido]
     with st.expander(f"🛠️ Documentos que todavía no tienen agente ({len(por_construir)})"):
         st.caption("Salen de los anexos del formulario. Cuando definamos los criterios de uno, se construye y aparece arriba con su cara y su interruptor. "

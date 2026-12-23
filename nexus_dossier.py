@@ -4,17 +4,20 @@ nexus_dossier.py — Armado del dossier foliado para trámites INVIMA (NexusCore
 
 Hace, solo con `pypdf` (que la app ya usa) y PDF "en crudo" (sin librerías nuevas):
   * ordena los documentos por anexo (numeral del formulario) y por orden dentro del anexo,
-  * crea la HOJA SEPARADORA de cada anexo con el diseño que usa Harry:
-        encabezado (producto | solicitud · tipo/riesgo · importador), «ANEXO N», título, artículo/literal,
-        «A continuación:» con cada documento y su rango de folios (original / «Traducción al español»),
-        y al pie «Folios de este anexo: a – b» y «Total del dossier: N folios»,
-  * estampa el FOLIO en cada página (respeta rotación y recortes de página),
+  * crea la HOJA SEPARADORA de cada anexo con el diseño de los dossier de Tree (medido en dossier reales ya presentados, en blanco y negro):
+        encabezado (producto; debajo, solicitud · tipo/riesgo · importador), «ANEXO N», título, artículo/literal («Art.18/ literal b»),
+        «A continuación:» con cada documento y su folio (original / «Traducción al español»),
+        y al pie «Folios de este anexo: a – b» (izquierda) y «Total del dossier: N folios» (derecha),
+  * estampa el FOLIO en cada página (respeta rotación y recortes de página): solo el número, en un recuadro abajo a la derecha;
+    la separadora también lleva folio y entra en el rango del anexo,
   * crea los MARCADORES (nivel 1 = anexo, nivel 2 = cada documento con su traducción),
-  * corta del dossier ya foliado un PDF por anexo (carpeta SOMETER) para que los folios coincidan con el formulario,
+  * quita los HIPERVÍNCULOS de los documentos (la Oficina Virtual del INVIMA no los admite),
+  * corta del dossier ya foliado un PDF por anexo (carpeta SOMETER, cada uno con su separadora) para que los folios coincidan con el formulario,
   * entrega el PLAN DE FOLIOS (Excel) para copiar a la columna FOLIO del formulario.
 
 Reglas: no se inventa ningún documento; si un PDF no se puede leer se avisa y NO se omite en silencio;
 los documentos de terceros conservan sus pies de página (el folio es un sello pequeño en la esquina).
+Cada convención se puede cambiar con los parámetros de `armar_dossier` (posición del folio, prefijo, si la separadora cuenta como folio…).
 """
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ import unicodedata
 from typing import Dict, List, Optional
 
 from pypdf import PdfReader, PdfWriter
+from pypdf.generic import ArrayObject, NameObject
 
 # ----------------------------------------------------------------------------------------
 # Medidas de texto (Helvetica estándar; no se incrustan fuentes)
@@ -161,13 +165,13 @@ class _Lienzo:
 # Formato de artículo/literal
 # ----------------------------------------------------------------------------------------
 def formatear_articulo(texto: str) -> str:
-    """'Art.29 lit. b' -> 'Art.29/ Literal b' (el formato de las hojas separadoras de Harry). Vacío -> vacío."""
+    """'Art.29 lit. b' -> 'Art.29/ literal b' (el formato de las hojas separadoras de Tree, con «literal» en minúscula). Vacío -> vacío."""
     t = str(texto or "").strip()
     if not t:
         return ""
     m = re.match(r"(?i)^\s*art\.?\s*(\d+)\s*(?:[,/]?\s*(?:lit\.?|literal)\s*([a-zA-Z]))?\s*$", t)
     if m:
-        return f"Art.{m.group(1)}" + (f"/ Literal {m.group(2).lower()}" if m.group(2) else "")
+        return f"Art.{m.group(1)}" + (f"/ literal {m.group(2).lower()}" if m.group(2) else "")
     return t
 
 
@@ -178,67 +182,72 @@ def _rango(a: int, b: int) -> str:
 # ----------------------------------------------------------------------------------------
 # Hoja separadora
 # ----------------------------------------------------------------------------------------
-AZUL = (0.12, 0.22, 0.39)
-GRIS = (0.35, 0.38, 0.42)
-GRIS_CLARO = (0.62, 0.64, 0.68)
+NEGRO = (0.05, 0.05, 0.05)
+GRIS = (0.30, 0.30, 0.30)
 
 
 def hoja_separadora(ancho: float, alto: float, encabezado: dict, numero: str, titulo: str, articulo: str,
                     items: List[dict], folios_anexo: str, total_folios: int) -> bytes:
-    """Contenido (bytes) de UNA página separadora. `items`: [{"texto": str, "folios": "a – b"}]."""
+    """Contenido (bytes) de UNA página separadora, en blanco y negro como las de los dossier de Tree (medidas en dossier reales ya presentados): arriba el producto y, debajo,
+    «solicitud · tipo/riesgo · importador»; el «ANEXO N» grande con su título y el artículo/literal; «A continuación:» con cada documento y su folio; y al pie
+    «Folios de este anexo» (a la izquierda) y «Total del dossier» (a la derecha). `items`: [{"texto": str, "folios": "a – b"}]."""
     L = _Lienzo()
-    mx = 56.0
+    mx = 72.0
     ancho_util = ancho - 2 * mx
-    y = alto - 54
     # --- encabezado
-    partes = [p for p in (encabezado.get("producto"), encabezado.get("solicitud"), encabezado.get("importador")) if p]
-    cab = "  |  ".join(partes) if partes else ""
-    for linea in ajustar_texto(cab, 9, ancho_util):
-        L.texto(mx, y, linea, 9, "F1", GRIS)
+    y = alto - 70
+    if encabezado.get("producto"):
+        for linea in ajustar_texto(str(encabezado["producto"]), 9, ancho_util, True):
+            L.texto(mx, y, linea, 9, "F2", NEGRO)
+            y -= 13
+    resto = " · ".join(p for p in (encabezado.get("solicitud"), encabezado.get("importador")) if p)
+    for linea in ajustar_texto(resto, 8.5, ancho_util):
+        L.texto(mx, y, linea, 8.5, "F1", NEGRO)
         y -= 12
-    L.linea(mx, y - 2, ancho - mx, y - 2, 0.8, GRIS_CLARO)
+    y_regla = y - 6
+    L.linea(mx, y_regla, ancho - mx, y_regla, 0.8, NEGRO)
     # --- bloque principal
-    y = alto * 0.70
-    L.rect(mx, y - 6, 5, 52, relleno=AZUL)
-    L.texto(mx + 16, y + 8, f"ANEXO {numero}", 34, "F2", AZUL)
-    y -= 34
+    y = min(alto - 235, y_regla - 70)
+    L.texto(mx, y, f"ANEXO {numero}", 30, "F2", NEGRO)
+    y -= 39
     size_t = 19 if len(titulo) < 70 else 15
-    for linea in ajustar_texto(titulo, size_t, ancho_util - 16, True):
-        L.texto(mx + 16, y, linea, size_t, "F2", (0.1, 0.1, 0.1))
+    for linea in ajustar_texto(titulo, size_t, ancho_util, True):
+        L.texto(mx, y, linea, size_t, "F2", NEGRO)
         y -= size_t + 6
     if articulo:
-        y -= 2
-        L.texto(mx + 16, y, articulo, 12, "F3", GRIS)
-        y -= 20
+        y -= 4
+        L.texto(mx, y, articulo, 12, "F1", GRIS)
+        y -= 14
+    y_regla2 = min(y - 14, alto * 0.575)
+    L.linea(mx, y_regla2, ancho - mx, y_regla2, 0.8, NEGRO)
     # --- lista de documentos
-    y = min(y - 30, alto * 0.50)
-    L.texto(mx, y, "A continuación:", 12, "F2", AZUL)
-    y -= 22
-    piso = 118
+    y = y_regla2 - 30
+    L.texto(mx, y, "A continuación:", 12, "F2", NEGRO)
+    y -= 24
+    piso = 78
     n_total = len(items)
     size_i = 11 if n_total <= 12 else (10 if n_total <= 18 else 9)
     interlinea = size_i + 5
     mostradas = 0
     for it in items:
-        ancho_folios = ancho_texto(f"Folios {it['folios']}", size_i, False) + 14
-        lineas = ajustar_texto(it["texto"], size_i, ancho_util - 22 - ancho_folios)
+        etiqueta_folios = f"Folios {it['folios']}" if "–" in it["folios"] else f"Folio {it['folios']}"
+        ancho_folios = ancho_texto(etiqueta_folios, size_i, False) + 14
+        lineas = ajustar_texto(it["texto"], size_i, ancho_util - 18 - ancho_folios)
         if y - interlinea * len(lineas) < piso:
             break
-        L.texto(mx + 4, y, "•", size_i, "F1", AZUL)
+        L.texto(mx, y, "•", size_i, "F1", NEGRO)
         for k, ln in enumerate(lineas):
-            L.texto(mx + 18, y, ln, size_i, "F1", (0.1, 0.1, 0.1))
+            L.texto(mx + 14, y, ln, size_i, "F1", NEGRO)
             if k == 0:
-                L.texto_der(ancho - mx, y, f"Folios {it['folios']}" if "–" in it["folios"] else f"Folio {it['folios']}",
-                            size_i, "F2", AZUL)
+                L.texto_der(ancho - mx, y, etiqueta_folios, size_i, "F1", NEGRO)
             y -= interlinea
         mostradas += 1
     if mostradas < n_total:
-        L.texto(mx + 18, y, f"(+ {n_total - mostradas} documento(s) más; ver el plan de folios)", 9, "F3", GRIS)
+        L.texto(mx + 14, y, f"(+ {n_total - mostradas} documento(s) más; ver el plan de folios)", 9, "F3", GRIS)
     # --- pie
-    L.linea(mx, 92, ancho - mx, 92, 0.8, GRIS_CLARO)
     if folios_anexo:
-        L.texto(mx, 72, f"Folios de este anexo: {folios_anexo}", 11, "F2", AZUL)
-    L.texto(mx, 56, f"Total del dossier: {total_folios} folios", 10, "F1", GRIS)
+        L.texto(mx, 40, f"Folios de este anexo: {folios_anexo}", 9.5, "F2", NEGRO)
+    L.texto_der(ancho - mx, 40, f"Total del dossier: {total_folios} folios", 9.5, "F1", NEGRO)
     return L.bytes()
 
 
@@ -251,7 +260,7 @@ def _caja_visible(page):
     return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
 
 
-def _contenido_sello(page, texto: str, posicion: str, size: float = 9.5, margen: float = 14.0) -> bytes:
+def _contenido_sello(page, texto: str, posicion: str, size: float = 10.0, margen: float = 14.0) -> bytes:
     x0, y0, x1, y1 = _caja_visible(page)
     try:
         rot = int(page.get("/Rotate", 0) or 0) % 360
@@ -277,10 +286,15 @@ def _contenido_sello(page, texto: str, posicion: str, size: float = 9.5, margen:
     return b"q %.4f %.4f %.4f %.4f %.4f %.4f cm\n" % cm + L.bytes() + b"\nQ"
 
 
-def sellar_pdf(reader: PdfReader, folio_inicial: int, posicion: str = "sup_der", prefijo: str = "Folio") -> List:
+def _texto_folio(prefijo: str, n: int) -> str:
+    """El texto del sello: el número solo (como en los dossier de Tree) o, si se pide un prefijo, «Folio 12»."""
+    return f"{prefijo} {n}".strip()
+
+
+def sellar_pdf(reader: PdfReader, folio_inicial: int, posicion: str = "inf_der", prefijo: str = "") -> List:
     """Devuelve la lista de páginas ya selladas (objetos de pypdf) con folios consecutivos desde `folio_inicial`."""
     paginas = list(reader.pages)
-    contenidos = [(612, 792, _contenido_sello(p, f"{prefijo} {folio_inicial + i}", posicion)) for i, p in enumerate(paginas)]
+    contenidos = [(612, 792, _contenido_sello(p, _texto_folio(prefijo, folio_inicial + i), posicion)) for i, p in enumerate(paginas)]
     overlay = PdfReader(io.BytesIO(_pdf_raw(contenidos)))
     for p, ov in zip(paginas, overlay.pages):
         p.merge_page(ov)
@@ -290,6 +304,33 @@ def sellar_pdf(reader: PdfReader, folio_inicial: int, posicion: str = "sup_der",
 # ----------------------------------------------------------------------------------------
 # Armado
 # ----------------------------------------------------------------------------------------
+def quitar_hipervinculos(pagina) -> int:
+    """Quita de una página (de pypdf) los hipervínculos: las anotaciones «/Link», tanto las que llevan a una dirección web como las que saltan a otra parte del PDF.
+    La Oficina Virtual del INVIMA no admite PDF con hipervínculos. El texto subrayado queda como está (solo deja de ser clicable); los marcadores del dossier no se tocan.
+    Devuelve cuántos quitó."""
+    try:
+        anotaciones = pagina.get("/Annots")
+        if anotaciones is None:
+            return 0
+        conservar, quitados = [], 0
+        for a in anotaciones.get_object():
+            try:
+                if str(a.get_object().get("/Subtype")) == "/Link":
+                    quitados += 1
+                    continue
+            except Exception:                                  # noqa: BLE001  (una anotación rara se deja como está)
+                pass
+            conservar.append(a)
+        if quitados:
+            if conservar:
+                pagina[NameObject("/Annots")] = ArrayObject(conservar)
+            else:
+                del pagina["/Annots"]
+        return quitados
+    except Exception:                                          # noqa: BLE001  (si no se puede revisar, el documento se incluye igual)
+        return 0
+
+
 def _limpiar_nombre(t: str, maximo=90) -> str:
     t = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", str(t)).strip(" .")
     return re.sub(r"\s{2,}", " ", t)[:maximo].strip() or "documento"
@@ -317,14 +358,17 @@ def _num_orden(numero: str):
     return (int(m.group(1)), m.group(2).upper()) if m else (9999, str(numero))
 
 
-def armar_dossier(anexos: List[dict], encabezado: dict, posicion_folio: str = "sup_der", contar_separadoras: bool = False,
-                  incluir_separadoras: bool = True, tamano_hoja: str = "carta", incluir_separadora_en_cortes: bool = False,
-                  prefijo_folio: str = "Folio", progreso=None) -> dict:
+def armar_dossier(anexos: List[dict], encabezado: dict, posicion_folio: str = "inf_der", contar_separadoras: bool = True,
+                  incluir_separadoras: bool = True, tamano_hoja: str = "carta", incluir_separadora_en_cortes: bool = True,
+                  prefijo_folio: str = "", progreso=None, quitar_vinculos: bool = True) -> dict:
     """
     anexos: [{"numero": "4", "titulo": "...", "articulo": "Art.29 lit. b",
               "docs": [{"nombre": "x.pdf", "bytes": b"...", "tipo": "original"|"traduccion", "titulo": ""}]}]
     Devuelve {"pdf": bytes, "plan": [...], "cortes": {nombre_archivo: bytes}, "total_folios": int, "total_paginas": int,
               "avisos": [...], "rangos_anexo": {numero: "a – b"}}
+    Los valores por defecto son los de los dossier de Tree (medidos en dossier reales ya presentados): el folio es solo el número, en un recuadro abajo a la derecha; la separadora lleva folio y
+    cuenta en el rango del anexo («Folios de este anexo: 135 – 136»); y cada PDF para SOMETER empieza con su separadora.
+    quitar_vinculos: quita los hipervínculos de los documentos (la Oficina Virtual del INVIMA no los admite) y lo dice en los avisos.
     """
     avisos: List[str] = []
     ancho, alto = (595.0, 842.0) if str(tamano_hoja).lower() == "a4" else (612.0, 792.0)
@@ -356,7 +400,7 @@ def armar_dossier(anexos: List[dict], encabezado: dict, posicion_folio: str = "s
         for d in an["docs"]:
             d["ini"], d["fin"] = folio, folio + d["n"] - 1
             folio += d["n"]
-        an["ini"], an["fin"] = an["docs"][0]["ini"], an["docs"][-1]["fin"]
+        an["ini"], an["fin"] = (an["folio_sep"] if an["folio_sep"] is not None else an["docs"][0]["ini"]), an["docs"][-1]["fin"]
     total_folios = folio - 1
 
     # 3) Escribir
@@ -366,6 +410,7 @@ def armar_dossier(anexos: List[dict], encabezado: dict, posicion_folio: str = "s
     pag_actual = 0
     total_pasos = sum(len(a["docs"]) for a in modelo)
     paso = 0
+    vinculos_quitados, docs_con_vinculos = 0, []
     for an in modelo:
         titulo_anexo = f"ANEXO {an['numero']}. {an['titulo']}"
         pag_anexo = pag_actual
@@ -384,15 +429,21 @@ def armar_dossier(anexos: List[dict], encabezado: dict, posicion_folio: str = "s
             sep_page = sep_reader.pages[0]
             if contar_separadoras:
                 # esta página sí lleva sello con su folio
-                sep_page.merge_page(PdfReader(io.BytesIO(_pdf_raw([(612, 792, _contenido_sello(sep_page, f"{prefijo_folio} {an['folio_sep']}", posicion_folio))]))).pages[0])
+                sep_page.merge_page(PdfReader(io.BytesIO(_pdf_raw([(612, 792, _contenido_sello(sep_page, _texto_folio(prefijo_folio, an['folio_sep']), posicion_folio))]))).pages[0])
             w.add_page(sep_page)
             pag_actual += 1
         pag_primera_doc = pag_actual
         hijos = []
         for d in an["docs"]:
             paginas = sellar_pdf(d["reader"], d["ini"], posicion_folio, prefijo_folio)
+            quitados_doc = 0
             for p in paginas:
+                if quitar_vinculos:
+                    quitados_doc += quitar_hipervinculos(p)
                 w.add_page(p)
+            if quitados_doc:
+                vinculos_quitados += quitados_doc
+                docs_con_vinculos.append(d.get("nombre", "documento"))
             etiqueta = d.get("titulo") or re.sub(r"\.pdf$", "", d.get("nombre", ""), flags=re.I)
             hijos.append(((("Traducción al español — " + d["titulo"]) if d.get("titulo") else "Traducción al español")
                           if d.get("tipo") == "traduccion" else etiqueta, pag_actual))
@@ -402,10 +453,16 @@ def armar_dossier(anexos: List[dict], encabezado: dict, posicion_folio: str = "s
                 progreso(paso, total_pasos, d.get("nombre", ""))
         marcadores.append((titulo_anexo, pag_anexo, hijos))
         cortes_idx[str(an["numero"])] = (pag_primera_doc, pag_actual - 1, hijos, pag_anexo, an)
+        if an["folio_sep"] is not None:                          # la separadora también es un folio: sale en el plan para que las sumas cuadren con el total
+            plan.append({"Anexo": an["numero"], "Título del anexo": an["titulo"], "Documento": "(hoja separadora)", "Tipo": "Hoja separadora", "Páginas": 1,
+                         "Folio inicial": an["folio_sep"], "Folio final": an["folio_sep"], "Folios": str(an["folio_sep"])})
         for d in an["docs"]:
             plan.append({"Anexo": an["numero"], "Título del anexo": an["titulo"], "Documento": d.get("nombre", ""),
                          "Tipo": "Traducción al español" if d.get("tipo") == "traduccion" else "Original",
                          "Páginas": d["n"], "Folio inicial": d["ini"], "Folio final": d["fin"], "Folios": _rango(d["ini"], d["fin"])})
+    if vinculos_quitados:
+        avisos.append(f"Se quitaron {vinculos_quitados} hipervínculo(s) de {len(docs_con_vinculos)} documento(s) ({', '.join(docs_con_vinculos[:4])}{'…' if len(docs_con_vinculos) > 4 else ''}): "
+                      "la Oficina Virtual del INVIMA no admite PDF con hipervínculos. El texto sigue igual, solo dejó de ser clicable.")
     # marcadores
     for titulo_anexo, pag, hijos in marcadores:
         padre = w.add_outline_item(titulo_anexo, pag)

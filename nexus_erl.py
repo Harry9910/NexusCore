@@ -95,7 +95,8 @@ PROMPT_SISTEMA = (
     "9. «tipo_documento»: existencia_representacion (certificado de existencia y representación legal o su equivalente en el país), matricula_mercantil "
     "(solo certifica la matrícula mercantil de una persona natural o de un establecimiento de comercio), otro.\n"
     "10. «sociedad.estado»: activa, cancelada, disuelta, en_liquidacion, otro o no_indica, según lo que diga el documento sobre el estado de la matrícula "
-    "o de la sociedad (en «estado_texto» copia lo que dice). Si no dice nada, no_indica.\n"
+    "o de la sociedad (en «estado_texto» copia lo que dice). Si el certificado dice que la sociedad «no se encuentra disuelta» (o «no se haya disuelta») y "
+    "que su duración es indefinida o vigente, el estado es activa y en «estado_texto» copias esa frase. Si no dice nada, no_indica.\n"
     "11. «vigencia.declarada» es true solo si el certificado dice por cuánto tiempo (o hasta cuándo) es válido o verificable; en ese caso llena la fecha de "
     "vencimiento o la duración (valor y unidad: dias, meses o anos). No calcules fechas: copia lo que dice.\n"
     "12. Nombres de personas tal como están escritos, sin títulos. «tamano» solo si el certificado lo dice.\n"
@@ -145,6 +146,30 @@ _PAT_EXPEDICION_FUERTE = r"fecha\s+(?:de\s+)?expedici[oó]n|fecha\s+de\s+emisi[o
 _PAT_EXPEDICION_DEBIL = r"expedid[oa]\s+(?:el|en)|expedici[oó]n\s*:|issued\s+(?:on|at)"
 
 
+_RE_ESTADO_SOCIEDAD = re.compile(r"\b(no\s+)?se\s+(?:encuentra|halla|haya)\s+(disuelt[ao]|en\s+liquidaci[oó]n)(?:\s+y\s+su\s+duraci[oó]n\s+es\s+\w+)?", re.I)
+
+
+def _estado_en_texto(info: Optional[InfoPDF]) -> Tuple[Optional[str], str]:
+    """Lo que dice el texto propio del PDF sobre si la sociedad está disuelta: («activa», frase) si dice que NO se encuentra disuelta, («disuelta», frase) si dice que
+    SÍ (o que está en liquidación) y (None, «») si no dice nada. Si aparecen las dos cosas, manda la más grave."""
+    if info is None or not info.con_texto_propio:
+        return None, ""
+    no, si = "", ""
+    for i, t in enumerate(info.paginas, 1):
+        if not t or info.es_ocr(i):
+            continue
+        for m in _RE_ESTADO_SOCIEDAD.finditer(re.sub(r"\s+", " ", t)):
+            if m.group(1):
+                no = no or m.group(0)
+            else:
+                si = si or m.group(0)
+    if si:
+        return "disuelta", si
+    if no:
+        return "activa", no
+    return None, ""
+
+
 def enriquecer(c: dict, info: InfoPDF) -> Dict[str, Optional[bool]]:
     """Segunda lectura, sin IA, del texto del PDF: la fecha que va junto a «Fecha de expedición». Si la IA no encontró la fecha y el texto trae una sola,
     se usa esa; si la IA leyó una fecha que el texto no confirma, queda marcada para revisar. Comprueba además que el NIT y la razón social estén en el texto."""
@@ -161,6 +186,11 @@ def enriquecer(c: dict, info: InfoPDF) -> Dict[str, Optional[bool]]:
     ver["expedicion_en_cita"] = nd.fecha_en_cita(c.get("expedicion_fecha"), c.get("expedicion_cita", ""))
     ver["nit"] = nd.numero_en_pdf(c.get("nit"), info) if c.get("nit") else None
     ver["razon_social"] = nd.nombre_en_pdf(c["razon_social"], info) if c.get("razon_social") else None
+    # el estado de la empresa: las cámaras de comercio no traen una línea «Estado de la matrícula» sino «no se encuentra disuelta y su duración es indefinida»
+    est, frase = _estado_en_texto(info)
+    if est == "activa" and (c.get("estado") or "no_indica") == "no_indica":
+        c["estado"], c["estado_texto"], c["estado_origen"] = "activa", frase, "texto"
+    ver["estado_texto"] = None if est is None or (c.get("estado") or "no_indica") in ("no_indica", "otro") else ((est == "activa") == (c["estado"] == "activa"))
     return ver
 
 
@@ -356,10 +386,13 @@ def _c_estado(c: dict, ver: dict, origen: str) -> Criterio:
     pag = c.get("sociedad_pagina")
     estado, texto = c.get("estado") or "no_indica", c.get("estado_texto")
     dice = f" («{texto}»)" if texto else ""
+    if estado in ("activa", "cancelada", "disuelta", "en_liquidacion", "otro") and ver.get("estado_texto") is False:
+        return Criterio(n, nombre, REV, f"Leí que la empresa figura como {ETIQUETA_ESTADO[estado].lower()}{dice}, pero el texto del PDF dice otra cosa sobre su estado: "
+                                        "confírmalo en el documento.", pag)
     if estado in ("activa", "cancelada", "disuelta", "en_liquidacion", "otro") and ver.get("sociedad") is False:
         return Criterio(n, nombre, REV, f"Leí que la empresa figura como {ETIQUETA_ESTADO[estado].lower()}{dice}, pero no encontré esa frase en el texto del PDF: confírmalo.", pag)
     if estado == "activa":
-        return Criterio(n, nombre, OK, f"La empresa figura como activa{dice}.", pag)
+        return Criterio(n, nombre, OK, f"La empresa figura como activa{dice}" + (" (lo leí del texto del PDF: la IA no lo encontró)." if c.get("estado_origen") == "texto" else "."), pag)
     if estado in ("cancelada", "disuelta"):
         return Criterio(n, nombre, MAL, f"La empresa figura como {ETIQUETA_ESTADO[estado].lower()}{dice}: ya no existe para efectos del trámite.", pag)
     if estado == "en_liquidacion":

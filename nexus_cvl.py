@@ -118,12 +118,19 @@ def sumar_meses(d: datetime.date, n: int) -> datetime.date:
     return datetime.date(y, m, min(d.day, calendar.monthrange(y, m)[1]))
 
 
-_HONORIFICOS = {"dr", "dra", "mr", "mrs", "ms", "miss", "sr", "sra", "ing", "lic", "prof", "hon", "md", "phd", "mph", "rn", "esq", "cdr", "capt", "rdml"}
+_HONORIFICOS = {"dr", "dra", "mr", "mrs", "ms", "miss", "sr", "sra", "srta", "ing", "lic", "prof", "profa", "hon", "md", "phd", "mph", "msc", "mba", "rn", "esq",
+                "jr", "ii", "iii", "dds", "dmd", "rac", "pmp", "dott", "dottssa", "avv", "arch", "geom", "rag", "sig", "sigra", "mme", "mlle", "mtro", "mtra",
+                "herr", "frau", "drs", "mevr",
+                "cdr", "capt", "rdml", "lcdr", "ltc", "col", "maj", "cpt", "usphs", "usn", "usaf", "usmc", "uscg"}
 _PARTICULAS = {"de", "del", "la", "las", "los", "y", "e", "van", "von", "der", "den", "da", "di", "du", "le", "el"}
+# credenciales que se escriben con puntos o espacios («Ph.D.», «M.D.», «Dott.ssa»): se quitan ANTES de separar en palabras; si no, «Ph.D.» quedaría
+# como dos palabras sueltas («ph» y «d») y el mismo nombre con y sin título se vería como dos personas distintas
+_CREDENCIALES_RE = re.compile(r"(?<![a-z])(?:ph\.?\s?d|m\.?\s?d|d\.?\s?d\.?\s?s|d\.?\s?m\.?\s?d|m\.?\s?p\.?\s?h|m\.?\s?sc|m\.?\s?b\.?\s?a|dott\.?\s?ssa)(?![a-z])")
 
 
 def _tokens_nombre(s: str) -> List[str]:
-    t = re.sub(r"[^a-z]+", " ", _sin_tildes(s).lower())
+    t = _CREDENCIALES_RE.sub(" ", _sin_tildes(s).lower())
+    t = re.sub(r"[^a-z]+", " ", t)
     return [x for x in t.split() if x not in _HONORIFICOS and x not in _PARTICULAS]
 
 
@@ -142,8 +149,9 @@ def comparar_nombres(a: str, b: str) -> Tuple[str, str]:
     extra_a, extra_b = fa - fb, fb - fa
     comunes = fa & fb
     if len(comunes) >= 2 and (not extra_a or not extra_b):
-        corto_ini, largo_extra = (ia, extra_b) if not extra_a else (ib, extra_a)
-        if corto_ini and not corto_ini <= {x[0] for x in largo_extra}:
+        corto_ini, largo_extra, largo_ini = (ia, extra_b, ib) if not extra_a else (ib, extra_a, ia)
+        # una inicial del nombre corto queda «sin pareja» solo si el largo no la trae también como inicial suya
+        if (corto_ini - largo_ini) and not (corto_ini - largo_ini) <= {x[0] for x in largo_extra}:
             return "distinto", "Las iniciales intermedias no coinciden con los nombres del otro."
         return "compatible", "Uno de los dos trae nombres o iniciales intermedias de más."
     # casi iguales (error de tipeo o de lectura): cada palabra distinta tiene una pareja muy parecida en el otro nombre
@@ -460,6 +468,7 @@ ESQUEMA_JSON = """{
   "apostille": {"presente": true, "pais": "país del apostille", "persona_certificada": "nombre en «has been signed by» / «ha sido firmado por»", "calidad": "«acting in the capacity of» / «quien actúa en calidad de»", "autoridad": "autoridad que apostilla", "fecha": "AAAA-MM-DD", "numero": "número del apostille", "pagina": 2, "cita": "fragmento literal"},
   "legalizacion_consular": {"presente": false, "pagina": null, "cita": null},
   "intervencion_notarial": {"presente": false, "detalle": null, "pagina": null, "cita": null},
+  "carta_respaldo": {"presente": false, "pagina": null, "entidad": null, "firmante": null, "cargo": null, "cita": null},
   "notas": "lo que no se lee bien o lo dudoso, en una o dos frases (o null)"
 }"""
 
@@ -484,7 +493,12 @@ PROMPT_SISTEMA = (
     "9. «persona_certificada» del apostille es el nombre de la casilla «has been signed by» / «ha sido firmado por»: la persona cuya firma certifica el apostille.\n"
     "10. «vigencia.declarada» es true solo si el documento dice por cuánto tiempo o hasta cuándo es válido; false si no dice nada de su vigencia. «fecha_vencimiento» solo si el documento ESCRIBE esa fecha; si dice un plazo («válido por dos años»), llena «duracion_meses» y deja «fecha_vencimiento» en null: NO calcules fechas, el programa hace la cuenta.\n"
     "11. «intervencion_notarial» es true solo si el documento lleva firma, sello o certificación de un notario (notary public).\n"
-    "12. Si algo no existe en el documento (por ejemplo no hay apostille), usa «presente»: false y null en los demás campos de ese bloque.\n\n"
+    "12. Si algo no existe en el documento (por ejemplo no hay apostille), usa «presente»: false y null en los demás campos de ese bloque.\n"
+    "13. «carta_respaldo» es true solo si, delante o junto al CVL, hay una carta o certificado de OTRA entidad o de un funcionario superior que dice que el "
+    "CVL tiene el mismo valor o que acredita a quien lo expide (por ejemplo el «Certificate of Authorization» de un ministerio sobre un instituto relacionado). "
+    "«firmante» es quien firma ESA carta, no el CVL. Si el CVL no la trae, «presente»: false.\n"
+    "14. Si el CVL está firmado pero el nombre del firmante NO está impreso (solo la firma a mano y su cargo), deja «firmante_cvl.nombre» en null y copia el cargo: "
+    "no descifres la firma a mano.\n\n"
     "Responde ÚNICAMENTE con un objeto JSON válido (sin ``` y sin texto antes ni después) con esta forma exacta; los valores de abajo son solo un ejemplo "
     "de formato:\n" + ESQUEMA_JSON
 )
@@ -613,6 +627,7 @@ def normalizar_extraccion(raw: dict) -> dict:
     raw = raw if isinstance(raw, dict) else {}
     em, fi, fx, vg = _obj(raw, "emisor", "nombre"), _obj(raw, "firmante_cvl", "nombre"), _obj(raw, "fecha_expedicion", "fecha"), _obj(raw, "vigencia")
     ap, co, no = _obj(raw, "apostille"), _obj(raw, "legalizacion_consular"), _obj(raw, "intervencion_notarial")
+    ca = _obj(raw, "carta_respaldo")
     pg = raw.get("paginas") if isinstance(raw.get("paginas"), dict) else {}
     meses = _i(vg.get("duracion_meses"))
     return {
@@ -634,6 +649,8 @@ def normalizar_extraccion(raw: dict) -> dict:
         "consular_presente": _b(co.get("presente")), "consular_pagina": _i(co.get("pagina")), "consular_cita": _s(co.get("cita")),
         "notarial_presente": _b(no.get("presente")), "notarial_detalle": _s(no.get("detalle")), "notarial_pagina": _i(no.get("pagina")),
         "notarial_cita": _s(no.get("cita")),
+        "carta_presente": _b(ca.get("presente")), "carta_pagina": _i(ca.get("pagina")), "carta_entidad": _s(ca.get("entidad")),
+        "carta_firmante": _s(ca.get("firmante")), "carta_cargo": _s(ca.get("cargo")), "carta_cita": _s(ca.get("cita")),
         "notas": _s(raw.get("notas")),
     }
 
@@ -645,7 +662,7 @@ CAMPOS_EDITABLES = ("emisor_nombre", "emisor_tipo", "firmante_nombre", "firmante
 GRUPOS_CITA = {"emisor": ("emisor_cita", "emisor_pagina"), "firmante": ("firmante_cita", "firmante_pagina"),
                "expedicion": ("expedicion_cita", "expedicion_pagina"), "vigencia": ("vigencia_cita", "vigencia_pagina"),
                "apostille": ("apostille_cita", "apostille_pagina"), "consular": ("consular_cita", "consular_pagina"),
-               "notarial": ("notarial_cita", "notarial_pagina")}
+               "notarial": ("notarial_cita", "notarial_pagina"), "carta": ("carta_cita", "carta_pagina")}
 
 
 def verificar_citas(campos: dict, info: InfoPDF) -> Dict[str, Optional[bool]]:
@@ -655,6 +672,7 @@ def verificar_citas(campos: dict, info: InfoPDF) -> Dict[str, Optional[bool]]:
         v[g] = cita_en_pdf(campos.get(kc, ""), campos.get(kp), info) if campos.get(kc) else None
     v["firmante_nombre"] = nombre_en_pdf(campos.get("firmante_nombre", ""), info) if campos.get("firmante_nombre") else None
     v["apostille_persona"] = nombre_en_pdf(campos.get("apostille_persona", ""), info) if campos.get("apostille_persona") else None
+    v["carta_firmante"] = nombre_en_pdf(campos.get("carta_firmante", ""), info) if campos.get("carta_firmante") else None
     return v
 
 
@@ -762,13 +780,51 @@ def _c_apostille(c: dict) -> Criterio:
     return Criterio(n, nombre, REV, "No se pudo establecer si trae apostille.", None)
 
 
+_CARGO_GENERICO = {"of", "the", "for", "and", "de", "del", "la", "el", "en", "y", "director", "directora", "head", "chief", "manager", "officer", "acting",
+                   "department", "division", "office", "bureau", "dept", "dpto", "departamento", "oficina", "direccion", "jefe"}
+
+
+def _cargos_distintos(a: str, b: str) -> bool:
+    """¿Dos cargos son claramente de puestos distintos? Compara las palabras que los distinguen (sin «director», «department»…). Si falta uno, no se sabe (False)."""
+    ta = {x for x in re.sub(r"[^a-z]+", " ", _sin_tildes(a).lower()).split() if x not in _CARGO_GENERICO and len(x) > 1}
+    tb = {x for x in re.sub(r"[^a-z]+", " ", _sin_tildes(b).lower()).split() if x not in _CARGO_GENERICO and len(x) > 1}
+    if not ta or not tb:
+        return False
+    return len(ta & tb) / len(ta | tb) < 0.6
+
+
+def _carta_del_apostille(c: dict, persona_apostille: str) -> dict:
+    """La carta de respaldo (p. ej. el «Certificate of Authorization» de un ministerio sobre un instituto relacionado), solo si la firma la misma persona
+    que certifica el apostille. Vacío si no hay carta o la firma otra persona."""
+    if c.get("carta_presente") is True and c.get("carta_firmante") and persona_apostille:
+        if comparar_nombres(c["carta_firmante"], persona_apostille)[0] in ("igual", "compatible"):
+            return {"firmante": c["carta_firmante"], "cargo": c.get("carta_cargo", ""), "entidad": c.get("carta_entidad", ""), "pagina": c.get("carta_pagina")}
+    return {}
+
+
 def _c_coincidencia(c: dict, ver: dict, apostillado: Criterio) -> Criterio:
     n, nombre = CRITERIOS[2]
     if apostillado.estado in (MAL,) or c.get("apostille_presente") is not True:
         return Criterio(n, nombre, NA, "Sin apostille no hay qué comparar.", None)
     a, b = c.get("firmante_nombre", ""), c.get("apostille_persona", "")
+    cargo = c.get("firmante_cargo", "")
     pag = c.get("apostille_pagina")
+    carta = _carta_del_apostille(c, b)
+    if carta:
+        donde = f" de la pág. {carta['pagina']}" if carta.get("pagina") else ""
+        de_quien = f" ({carta['entidad']})" if carta.get("entidad") else ""
+        nota_carta = (f" «{b}» firma la carta de respaldo{donde}{de_quien}, no el CVL; esa carta dice que el CVL vale lo mismo, así que, si se quiere "
+                      f"aceptar, lo decide quien lleva el trámite.")
+    else:
+        nota_carta = ""
     if not a or not b:
+        # el nombre de quien firma el CVL no está impreso (solo su cargo), pero hay una carta firmada por quien certifica el apostille y el CVL lo firma otro puesto
+        if not a and b and carta and cargo and _cargos_distintos(cargo, carta.get("cargo", "")) and ver.get("carta_firmante") is not False and ver.get("apostille_persona") is not False:
+            return Criterio(n, nombre, MAL, f"El apostille no corresponde a quien firma el CVL. Certifica a «{b}» (pág. {pag or '—'}), pero el CVL "
+                                            f"(pág. {c.get('firmante_pagina') or '—'}) lo firma {cargo} y su nombre no está impreso." + nota_carta, pag)
+        if not a and b and cargo:
+            return Criterio(n, nombre, REV, f"El nombre de quien firma el CVL no está impreso o no se lee (solo su cargo: {cargo}). Compáralo a mano con la persona del "
+                                            f"apostille «{b}» (CVL pág. {c.get('firmante_pagina') or '—'}, apostille pág. {pag or '—'})." + nota_carta, pag)
         falta = "quien firma el CVL" if not a else "la persona del apostille"
         return Criterio(n, nombre, REV, f"No pude leer el nombre de {falta}: compáralos a mano (CVL pág. {c.get('firmante_pagina') or '—'}, apostille pág. {pag or '—'}).", pag)
     nivel, expl = comparar_nombres(a, b)
@@ -785,7 +841,7 @@ def _c_coincidencia(c: dict, ver: dict, apostillado: Criterio) -> Criterio:
     # distinto: lo más grave. Si la IA pudo haberse equivocado al leer alguno de los dos nombres, se revisa a mano en vez de dar un NO.
     if ver.get("firmante_nombre") is False or ver.get("apostille_persona") is False:
         return Criterio(n, nombre, REV, f"Los nombres parecen distintos ({par}), pero no encontré alguno de ellos en el texto del PDF: puede ser un error de lectura. Compáralos a mano.", pag)
-    return Criterio(n, nombre, MAL, f"El apostille no corresponde a quien firma el CVL. {par}.", pag)
+    return Criterio(n, nombre, MAL, f"El apostille no corresponde a quien firma el CVL. {par}." + nota_carta, pag)
 
 
 def _c_notario(c: dict) -> Criterio:
@@ -804,7 +860,11 @@ def _c_notario(c: dict) -> Criterio:
     if rol == "funcionario_autoridad":
         if c.get("notarial_presente") is None:
             return Criterio(n, nombre, REV, "Lo firma un funcionario de la autoridad, pero no se pudo establecer si trae intervención de un notario.", pag)
-        return Criterio(n, nombre, OK, f"Lo firma «{c.get('firmante_nombre') or '—'}»" + (f", {c['firmante_cargo']}" if c.get("firmante_cargo") else "") + ".", pag)
+        if c.get("firmante_nombre"):
+            quien = f"«{c['firmante_nombre']}»" + (f", {c['firmante_cargo']}" if c.get("firmante_cargo") else "")
+        else:
+            quien = f"el {c['firmante_cargo']} (su nombre no está impreso)" if c.get("firmante_cargo") else "un funcionario de la autoridad"
+        return Criterio(n, nombre, OK, f"Lo firma {quien}.", pag)
     return Criterio(n, nombre, REV, "No se pudo establecer quién firma el CVL.", pag)
 
 
@@ -1095,6 +1155,7 @@ ETIQUETA_CAMPO = [
     ("vigencia_texto", "Texto de la vigencia"), ("apostille_presente", "¿Trae apostille?"), ("apostille_persona", "Persona que certifica el apostille"),
     ("apostille_calidad", "En calidad de"), ("apostille_autoridad", "Autoridad que apostilla"), ("apostille_fecha", "Fecha del apostille"),
     ("apostille_numero", "Número del apostille"), ("consular_presente", "¿Trae legalización consular?"), ("notarial_presente", "¿Trae intervención notarial?"),
+    ("carta_presente", "¿Trae carta de respaldo?"), ("carta_firmante", "Quién firma la carta de respaldo"), ("carta_entidad", "Entidad de la carta de respaldo"),
     ("fabricantes", "Fabricantes que nombra"), ("productos", "Productos que cubre"), ("referencias", "Referencias que cubre"), ("notas", "Notas de la lectura"),
 ]
 

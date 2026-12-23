@@ -4454,6 +4454,11 @@ def _ia_leer_documento_fuerte(system_prompt, mensaje, pdf_bytes):
     return _ia_con_modelos((_secreto_gemini("modelo_fuerte") or MODELO_FUERTE_DEFECTO,), system_prompt, mensaje, pdf_bytes)
 
 
+def _modelos_a_probar():
+    """Los modelos de Gemini que usa el programa para leer documentos, con su papel: los de lectura (en orden) y el de la relectura fuerte."""
+    return [(f"Lectura {i + 1}", m) for i, m in enumerate(_modelos_lectura())] + [("Relectura fuerte", _secreto_gemini("modelo_fuerte") or MODELO_FUERTE_DEFECTO)]
+
+
 def _contexto_mesa():
     """Lo que necesitan las pantallas de la Mesa de trámite y del panel de agentes (nexus_mesa_ui.py) de esta app."""
     usuario = st.session_state.get("usuario_activo_real", "")
@@ -5693,7 +5698,7 @@ else:
         with tab_diag:
             try:
                 from nexus_ui import render_diagnostico as _render_diag
-                _render_diag({"gemini": _llamar_gemini_api, "obtener_key_gemini": _obtener_api_key_gemini,
+                _render_diag({"gemini": _llamar_gemini_api, "modelos_gemini": _modelos_a_probar, "obtener_key_gemini": _obtener_api_key_gemini,
                               "cliente_gspread": get_gspread_client, "registrar_log": registrar_log,
                               "crear_driver": _crear_driver_eudamed})
             except ImportError as _e_nx2:
