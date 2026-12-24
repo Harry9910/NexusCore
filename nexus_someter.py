@@ -18,14 +18,13 @@ from __future__ import annotations
 
 VERSION = "1.0"
 
-import difflib
 import hashlib
 import io
 import re
 import unicodedata
 import zipfile
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import nexus_cvl as ncv
 import nexus_idioma as ni
@@ -37,6 +36,7 @@ REGLAS = {
         "Arma la carpeta DOSSIER como la de Tree: los documentos sueltos con el nombre «numeral. DESCRIPCIÓN SUFIJO» (EN, ES, EN-ES…) y las subcarpetas SOMETER, BORRADORES y VARIOS, en un ZIP para descomprimir en la carpeta del trámite.",
         "No toca el formulario: solo copia tu Excel dentro del DOSSIER. El FOLIO, los datos y la firma los pones tú.",
         "Si ya están todos los documentos y revisados y solo falta traducir, lo dice y te pide subir las traducciones (las haces tú).",
+        "Qué es traducción de qué lo decide el CONTENIDO (el idioma del texto, las fechas, los números y los códigos que se conservan, y las páginas), nunca el nombre del archivo: una traducción puede llamarse «ES», «traducido», «scan_0042» o igual que el original. Toma el ítem y el nombre de su original.",
         "Con las traducciones agrega cada una junto a su original y arma el DOSSIER foliado y la carpeta SOMETER con un solo PDF por ítem (todos los documentos del ítem juntos, cada original seguido de su traducción), sin hipervínculos y con el folio en cada página.",
         "Con exención de tarifa, el ítem 6 lleva primero la carta del contador, la cédula y la tarjeta profesional, y después la cámara de comercio.",
         "Las etiquetas del fabricante extranjero no se traducen (la Guía de etiquetado del INVIMA las acepta como vienen).",
@@ -286,6 +286,7 @@ class Analisis:
     idioma_props: Dict[str, float] = field(default_factory=dict)
     idioma_por_pagina: List[str] = field(default_factory=list)
     idioma_fuente: str = "sin_texto"
+    anclas: List[str] = field(default_factory=list)    # fechas, números y códigos del texto: lo que una traducción conserva (con ellos se emparejan original y traducción)
 
     @property
     def idioma(self) -> "ni.Idioma":
@@ -386,6 +387,7 @@ def analizar_archivos(archivos: List[Tuple[str, bytes]], usar_ocr: bool = True, 
             ncv.completar_ocr(info, trabajo)
             an.ocr_estado = info.ocr_estado
         an.texto = "\n".join(info.paginas[:3])[:MAX_CARACTERES_CLASIFICACION]
+        an.anclas = extraer_anclas(info.paginas)
         _llenar_idioma(an, info)
     return res
 
@@ -480,6 +482,7 @@ class Asignacion:
     rol_manual: bool = False           # la persona dijo qué es (p. ej. lo subió como traducción)
     par: str = ""                      # traducción: id del original que traduce
     par_manual: bool = False
+    par_razon: str = ""                # por qué se emparejó así (lo calcula `emparejar`; nunca por el nombre del archivo)
     no_traducir: Optional[bool] = None  # None = lo normal para ese ítem; True = decidido por la persona
     revisado: bool = False             # la persona lo revisó y sirve
     incluir: bool = True
@@ -545,31 +548,169 @@ def etiqueta_idioma(an: Analisis, a: Asignacion) -> str:
 
 
 # --------------------------------------------------------------------------------------------- emparejar originales y traducciones
-_RE_PALABRAS_TRAD = re.compile(r"\b(traduccion|traducido|traducida|trad|translation|translated|ingles|english|espanol|spanish|castellano)\b")
+# Qué es traducción de qué lo decide el CONTENIDO, nunca el nombre del archivo: la persona traduce en distintas plataformas y el archivo puede llamarse «ES»,
+# «traducido», «scan_0042» o igual que el original. Lo que se compara: el idioma del texto, las fechas, los números y los códigos (que una traducción conserva
+# tal cual) y el número de páginas (las traducciones de Tree conservan el diseño del original).
+_RE_ANCLA = re.compile(r"[a-z0-9@][a-z0-9@_\-/.:,]*")
+_OCR_CONFUSOS = str.maketrans({"o": "0", "l": "1", "i": "1"})       # lo que un OCR suele confundir dentro de un código
+MAX_ANCLAS = 800
+AUTO_MIN = 0.55          # parecido mínimo para reconocer SOLA a una traducción (si la persona no dijo que lo es)
+AUTO_PAGINAS = 0.6       # y páginas parecidas (hasta 2 de diferencia en un documento corto)
+DECLARADA_MIN = 0.25     # parecido mínimo para emparejar una traducción que la persona dijo que lo es
+MARGEN = 0.08            # si dos originales se parecen casi igual, no se escoge: se pregunta
+AUTO_EVIDENCIA = 3.0     # evidencia mínima (códigos iguales, contados con su peso) para reconocer SOLA a una traducción
+DECLARADA_EVIDENCIA = 0.9  # y para emparejar una que la persona dijo que lo es (un solo código propio del documento ya cuenta)
+
+_MESES = {
+    "1": "enero ene january jan janvier gennaio janeiro januar", "2": "febrero feb february febrero fevrier febbraio fevereiro februar",
+    "3": "marzo mar march mars marz marco", "4": "abril abr april apr avril aprile", "5": "mayo may mai maggio maio",
+    "6": "junio jun june juin giugno junho juni", "7": "julio jul july juillet luglio julho juli", "8": "agosto ago august aug aout agosto",
+    "9": "septiembre setiembre sep sept september septembre settembre setembro", "10": "octubre oct october octobre ottobre outubro oktober",
+    "11": "noviembre nov november novembre novembro", "12": "diciembre dic december dec decembre dicembre dezembro dezember",
+}
+MES_NUM = {nombre: int(n) for n, nombres in _MESES.items() for nombre in nombres.split()}
+_RE_FECHA_NUM = re.compile(r"(?<![0-9])(\d{1,4})[-/.](\d{1,2})[-/.](\d{1,4})(?![0-9])")
+_RE_FECHA_CJK = re.compile(r"(\d{4})\s*[年년]\s*(\d{1,2})\s*[月월]\s*(\d{1,2})\s*[日일]")
+_RE_FECHA_DMA = re.compile(r"(?<![0-9])(\d{1,2})\s*(?:st|nd|rd|th|o|º|°)?\.?\s*(?:de |del |of )?([a-z]{3,10})\.?,?\s*(?:de |del |of )?(\d{4})(?![0-9])")
+_RE_FECHA_MDA = re.compile(r"(?<![a-z])([a-z]{3,10})\.?\s+(\d{1,2})\s*(?:st|nd|rd|th)?,?\s+(\d{4})(?![0-9])")
 
 
-def raiz(an: Analisis, a: Asignacion) -> str:
-    """El nombre sin número, sin idioma y sin «traducción»: «CVL FDA APOSTILLADO» es igual para «4. … EN» y «4. … ES»."""
-    base = a.base or an.nombre_parseado.descripcion
-    return re.sub(r"\s+", " ", _RE_PALABRAS_TRAD.sub(" ", _norm(base))).strip()
+def _fecha(d: int, m: int, a: int) -> str:
+    """La misma fecha escrita de cualquier modo («15/03/2026», «2026-03-15», «15 de marzo de 2026», «March 15, 2026», «2026年3月15日») da el mismo ancla."""
+    if not (1 <= d <= 31 and 1 <= m <= 12 and 1900 <= a <= 2100):
+        return ""
+    return "fecha:" + "-".join(sorted((f"{d:02d}", f"{m:02d}", str(a))))
 
 
-# Palabras que dicen QUÉ clase de documento es: un catálogo no es la traducción de un inserto, aunque los dos estén en el numeral 8
-_CLASES_DOC = (("catalogo", r"catalogo|catalog|catalogue|brochure|folleto|datasheet|ficha tecnica"),
-               ("inserto", r"inserto|prospecto|insert|ifu|instrucciones de uso|instructions for use"),
-               ("manual", r"manual|guia de usuario|user guide"),
-               ("etiqueta", r"etiqueta|label|rotulo"))
+def _fechas(txt: str) -> Tuple[List[str], str]:
+    """Las fechas del texto (ya en minúsculas y sin tildes) y el texto sin ellas."""
+    res: List[str] = []
+
+    def num(m):
+        v = [m.group(1), m.group(2), m.group(3)]
+        años = [x for x in v if len(x) == 4]
+        otros = [x for x in v if len(x) <= 2]
+        if len(años) == 1 and len(otros) == 2:
+            f = _fecha(int(otros[0]), int(otros[1]), int(años[0]))
+            f = f or _fecha(int(otros[1]), int(otros[0]), int(años[0]))
+            if f:
+                res.append(f)
+                return " "
+        return m.group(0)
+
+    def dma(m):
+        mes = MES_NUM.get(m.group(2))
+        f = _fecha(int(m.group(1)), mes, int(m.group(3))) if mes else ""
+        if f:
+            res.append(f)
+            return " "
+        return m.group(0)
+
+    def mda(m):
+        mes = MES_NUM.get(m.group(1))
+        f = _fecha(int(m.group(2)), mes, int(m.group(3))) if mes else ""
+        if f:
+            res.append(f)
+            return " "
+        return m.group(0)
+
+    for rx, fn in ((_RE_FECHA_NUM, num), (_RE_FECHA_DMA, dma), (_RE_FECHA_MDA, mda)):
+        txt = rx.sub(fn, txt)
+    return res, txt
 
 
-def clases_doc(an: Analisis, a: Asignacion) -> set:
-    t = raiz(an, a)
-    return {c for c, pat in _CLASES_DOC if re.search(r"\b(?:" + pat + r")", t)}
+def _fechas_cjk(txt: str) -> Tuple[List[str], str]:
+    """«2026年3月15日» y «2026년 3월 15일» (se miran antes de quitar tildes: el hangul se descompone al normalizarlo)."""
+    res: List[str] = []
+
+    def cjk(m):
+        f = _fecha(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        if f:
+            res.append(f)
+            return " "
+        return m.group(0)
+
+    return res, _RE_FECHA_CJK.sub(cjk, txt)
 
 
-def clases_compatibles(an: Dict[str, Analisis], x: Asignacion, y: Asignacion) -> bool:
-    """False si los dos nombres dicen claramente que son documentos de distinta clase (catálogo / inserto / manual / etiqueta)."""
-    cx, cy = clases_doc(an[x.id], x), clases_doc(an[y.id], y)
-    return not (cx and cy and cx.isdisjoint(cy))
+def _es_año(tk: str) -> bool:
+    return bool(re.fullmatch(r"(19|20)\d\d", tk))
+
+
+def extraer_anclas(paginas: List[str], maximo: int = MAX_ANCLAS) -> List[str]:
+    """Fechas, números y códigos del texto (referencias, lotes, certificados, correos, direcciones web): lo que una traducción conserva tal cual.
+    Se compara sin tildes ni mayúsculas; una fecha vale igual escrita de cualquier modo; «1.234,56» = «1,234.56»; los años sueltos no cuentan (aparecen en todo);
+    y las confusiones típicas del OCR (o/0, l/1, i/1) no cuentan como diferencia."""
+    res = set()
+    for pag in paginas or []:
+        f_cjk, crudo = _fechas_cjk(str(pag or "").lower())
+        fechas, txt = _fechas(_sin_tildes(crudo))
+        res.update(f_cjk)
+        res.update(fechas)
+        for m in _RE_ANCLA.findall(txt):
+            tk = m.strip("-_/.:,")
+            if len(tk) < 4:
+                continue
+            if "@" in tk or tk.startswith("www."):
+                res.add(tk)
+                continue
+            if not any(c.isdigit() for c in tk):
+                continue
+            if re.fullmatch(r"[0-9][0-9.,]*", tk):
+                tk = re.sub(r"[.,]", "", tk)
+                if len(tk) >= 4 and not _es_año(tk):
+                    res.add(tk)
+                continue
+            res.add(tk.translate(_OCR_CONFUSOS))
+            for parte in re.split(r"[-_/.:,]", tk):                  # códigos compuestos: sus partes largas también
+                if len(parte) >= 4 and any(c.isdigit() for c in parte) and not _es_año(parte):
+                    res.add(parte.translate(_OCR_CONFUSOS))
+    return sorted(res)[:maximo]
+
+
+def frecuencias_de_anclas(analisis: List["Analisis"]) -> Dict[str, int]:
+    """En cuántos documentos del trámite aparece cada código o fecha. Lo que está en muchos documentos (el membrete del fabricante, números de normas, datos de
+    la empresa) no identifica a ninguno: pesa menos al decidir qué es traducción de qué."""
+    cuenta: Dict[str, int] = {}
+    for x in analisis:
+        for k in set(x.anclas):
+            cuenta[k] = cuenta.get(k, 0) + 1
+    return cuenta
+
+
+def _peso_ancla(veces: int) -> float:
+    """1 si lo tienen solo el original y su posible traducción; menos mientras más documentos lo comparten."""
+    return 1.0 if veces <= 2 else 1.0 / (veces - 1)
+
+
+def _parecido_paginas(po: int, pt: int) -> float:
+    dp = abs(po - pt)
+    mx = max(po, pt, 1)
+    return max(0.0, 1.0 - 0.2 * dp) if mx <= 10 else max(0.0, 1.0 - 2.5 * dp / mx)
+
+
+class Parecido(NamedTuple):
+    puntaje: float      # 0–1
+    iguales: int        # códigos y fechas iguales
+    paginas: float      # parecido en páginas, 0–1
+    evidencia: float    # los iguales, contados con su peso (los que están en muchos documentos valen menos)
+
+
+def similitud(o: Analisis, t: Analisis, frecuencias: Optional[Dict[str, int]] = None) -> Parecido:
+    """Qué tanto se parece una traducción `t` a un posible original `o`: la parte de lo que tiene el documento más corto que está en el otro (la traducción
+    puede traer de más la constancia del traductor), con pocos iguales vale menos, y el número de páginas multiplica. Sin texto en alguno de los dos solo hay
+    el número de páginas, que no alcanza para reconocer una traducción. `frecuencias`: en cuántos documentos del trámite está cada código (ver arriba)."""
+    a, b = set(o.anclas), set(t.anclas)
+    comun = a & b
+    pag = _parecido_paginas(o.n_paginas, t.n_paginas)
+    if not (a and b):
+        return Parecido(0.45 * pag, 0, pag, 0.0)
+    fr = frecuencias or {}
+    peso = lambda k: _peso_ancla(fr.get(k, 2))
+    ev = sum(peso(k) for k in comun)
+    menor = min(sum(peso(k) for k in a), sum(peso(k) for k in b))
+    cod = min(1.0, ev / menor) * min(1.0, ev / 4.0) if menor else 0.0
+    return Parecido(cod * (0.5 + 0.5 * pag), len(comun), pag, ev)
 
 
 def _item_de(plan: "nt.Plan", a: Asignacion) -> Optional["nt.ItemAnexo"]:
@@ -585,70 +726,138 @@ def claves_validas(plan: "nt.Plan") -> set:
 
 
 def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis]) -> List[str]:
-    """Pone a cada traducción el original que traduce (y reconoce como traducción al documento en español que acompaña a uno en otro idioma).
+    """Pone a cada traducción el original que traduce, mirando el contenido (nunca el nombre del archivo):
+      · un documento que la persona subió como traducción se empareja con el original que más se le parece (códigos y fechas iguales, páginas);
+      · un documento en español que se parece mucho a uno en otro idioma del mismo ítem (y no lo dijo la persona) se reconoce como su traducción;
+      · una traducción toma el ítem de su original (aunque su nombre no diga nada);
+      · el par que más se parece se queda con su original (ese original ya no cuenta para las demás traducciones, y eso aclara las dudas que quedaban);
+      · si aun así dos originales se le parecen casi igual, no se escoge: se avisa.
     Devuelve avisos. Lo que la persona fijó a mano (`rol_manual`, `par_manual`) no se toca."""
     avisos: List[str] = []
     for a in asigs:
         if not a.rol_manual:
             a.rol = "original"
         if not a.par_manual:
-            a.par = ""
-    grupos: Dict[str, List[Asignacion]] = {}
-    for a in asigs:
-        if a.incluir and a.clave and a.id in an and a.clave not in (SIGLA_CESION,):
-            it = _item_de(plan, a)
-            grupos.setdefault(str(it.n) if it else a.clave, []).append(a)
-    for _, lista in grupos.items():
-        def extranjero(x: Asignacion) -> bool:
-            if x.rol != "original" or es_bilingue(an[x.id], x):
-                return False
-            cod, _f = idioma_de(an[x.id], x)
-            return cod not in ("es",)                       # incluye «sin determinar»: puede tener su traducción
-        def en_espanol(x: Asignacion) -> bool:
-            cod, _f = idioma_de(an[x.id], x)
-            return cod == "es" and not es_bilingue(an[x.id], x)
-        # 1) un documento en español con la misma raíz que uno en otro idioma (o que dice «ES»/«TRAD») es su traducción
-        # (un original en otro idioma que ya tiene su traducción, por la raíz o porque la persona la emparejó, no se le ofrece a otro documento en español:
-        #  así un inserto que ya viene en español y lleva «ES» en el nombre no se confunde con la traducción del catálogo)
-        cubiertos = {t.par for t in lista if t.rol_manual and t.rol == "traduccion" and t.par}
-        for t in lista:
-            if (t.rol_manual and t.rol == "traduccion") or (not t.rol_manual and t.rol == "original" and en_espanol(t)):
-                cubiertos |= {o.id for o in lista if o is not t and extranjero(o) and raiz(an[o.id], o) == raiz(an[t.id], t)}
-        for t in lista:
-            if t.rol_manual or t.rol != "original" or not en_espanol(t):
+            a.par, a.par_razon = "", ""
+    act = [a for a in asigs if a.incluir and a.id in an and a.clave != SIGLA_CESION and not an[a.id].es_excel]
+    por_id = {a.id: a for a in act}
+
+    def codigo(x: Asignacion) -> str:
+        return idioma_de(an[x.id], x)[0]
+
+    def extranjero(x: Asignacion) -> bool:                           # incluye «sin determinar»: puede tener su traducción
+        return x.rol == "original" and not es_bilingue(an[x.id], x) and codigo(x) != "es"
+
+    def en_espanol(x: Asignacion) -> bool:
+        return codigo(x) == "es" and not es_bilingue(an[x.id], x)
+
+    def numero_item(x: Asignacion) -> Optional[int]:
+        it = _item_de(plan, x)
+        return it.n if it else None
+
+    def mismo_item(t: Asignacion, o: Asignacion) -> bool:           # un documento sin ítem puede ser de cualquiera
+        nt_, no_ = numero_item(t), numero_item(o)
+        return nt_ is None or no_ is None or nt_ == no_
+
+    frecuencias = frecuencias_de_anclas([an[x.id] for x in act])
+
+    def contradice(t: Asignacion, o: Asignacion) -> bool:
+        """Los dos tienen texto de sobra y no comparten ningún código propio (a lo sumo el membrete u otros datos que están en muchos documentos)."""
+        if len(an[o.id].anclas) < 6 or len(an[t.id].anclas) < 6:
+            return False
+        return not any(frecuencias.get(k, 2) <= 3 for k in set(an[o.id].anclas) & set(an[t.id].anclas))
+
+    def nombre(x: Asignacion) -> str:
+        return an[x.id].nombre
+
+    ocupados = {t.par for t in act if t.rol == "traduccion" and t.par_manual and t.par}      # originales que la persona ya emparejó
+    originales = [o for o in act if extranjero(o)]
+    declaradas = [t for t in act if t.rol_manual and t.rol == "traduccion" and not t.par_manual]
+    posibles = [t for t in act if not t.rol_manual and t.rol == "original" and en_espanol(t)]
+
+    # --- 1) los pares que mejor se parecen por contenido
+    cand_de: Dict[str, List[Tuple[float, int, float, float, Asignacion]]] = {}
+    for t in declaradas + posibles:
+        auto = t in posibles
+        cands = []
+        for o in originales:
+            if o is t or o.id in ocupados:
                 continue
-            nom = an[t.id].nombre_parseado
-            igual = [o for o in lista if o is not t and extranjero(o) and raiz(an[o.id], o) == raiz(an[t.id], t)]
-            dice = nom.dice_trad or nom.sufijo == "ES"
-            if igual:
-                t.rol = "traduccion"
-            elif dice:
-                libres = [o for o in lista if o is not t and extranjero(o) and o.rol == "original" and o.id not in cubiertos and clases_compatibles(an, t, o)]
-                if len(libres) == 1:
-                    t.rol = "traduccion"
-        traducciones = [t for t in lista if t.rol == "traduccion"]
-        originales = [o for o in lista if o.rol == "original" and not es_bilingue(an[o.id], o)]
-        ya = {t.par for t in traducciones if t.par_manual and t.par}
-        # 2) misma raíz
-        for t in traducciones:
-            if t.par:
-                continue
-            c = [o for o in originales if o is not t and idioma_de(an[o.id], o)[0] != "es" and raiz(an[o.id], o) == raiz(an[t.id], t)]
-            if len(c) >= 1:
-                t.par = c[0].id
-        # 3) uno con uno
-        sin_par = [t for t in traducciones if not t.par]
-        libres = [o for o in originales if idioma_de(an[o.id], o)[0] != "es" and o.id not in ya and o.id not in {t.par for t in traducciones if t.par}]
-        if len(sin_par) == 1 and len(libres) == 1:
-            sin_par[0].par = libres[0].id
-        # 4) los que más se parecen (≥ 85 %)
-        sin_par = [t for t in traducciones if not t.par]
-        if sin_par:
-            libres = [o for o in originales if idioma_de(an[o.id], o)[0] != "es" and o.id not in {t.par for t in traducciones if t.par}]
-            cand = sorted(((difflib.SequenceMatcher(None, raiz(an[o.id], o), raiz(an[t.id], t)).ratio(), t, o) for t in sin_par for o in libres), key=lambda x: -x[0])
-            for r, t, o in cand:
-                if r >= 0.85 and not t.par and o.id not in {x.par for x in traducciones if x.par}:
-                    t.par = o.id
+            sc, comun, pag, ev = similitud(an[o.id], an[t.id], frecuencias)
+            if auto:
+                if sc < AUTO_MIN or ev < (AUTO_EVIDENCIA if t.clave else AUTO_EVIDENCIA + 1) or pag < AUTO_PAGINAS:
+                    continue
+                # solo dentro del mismo ítem; entre ítems distintos únicamente con un parecido muy claro y si el ítem de la traducción era una suposición
+                if not mismo_item(t, o) and not (sc >= 0.7 and comun >= 5 and pag >= 0.8 and t.origen not in ("numero", "manual")):
+                    continue
+            else:
+                if sc < DECLARADA_MIN:
+                    continue
+                if ev < DECLARADA_EVIDENCIA and not (max(an[o.id].n_paginas, an[t.id].n_paginas) >= 6 and pag >= 0.9):
+                    continue                                        # sin un código propio en común, solo las páginas: únicamente vale en documentos largos
+                if not mismo_item(t, o) and t.origen in ("numero", "manual"):
+                    continue
+            cands.append((sc, comun, pag, ev, o))
+        # un documento sin texto (un escaneado sin leer) solo tiene sus páginas: no compite con uno que comparte códigos propios de sobra
+        if any(c[1] >= 5 and c[3] >= AUTO_EVIDENCIA for c in cands):
+            cands = [c for c in cands if c[1]]
+        if cands:
+            cands.sort(key=lambda c: (-c[0], nombre(c[4])))
+            cand_de[t.id] = cands
+    pendientes = [t for t in declaradas + posibles if t.id in cand_de]
+
+    def empatados(t: Asignacion) -> list:
+        """Los originales que se le parecen casi igual que el que más (descontando los que ya son de otra traducción)."""
+        cands = cand_de[t.id]
+        return [c for c in cands if cands[0][0] - c[0] < MARGEN and c[4].id not in ocupados]
+
+    while True:                                                      # el par más claro se queda con su original: eso puede aclarar los demás
+        elegibles = []
+        for t in pendientes:
+            if not t.par:
+                e = empatados(t)
+                if len(e) == 1:
+                    elegibles.append((e[0][0], nombre(t), t, e[0]))
+        if not elegibles:
+            break
+        _sc, _n, t, (sc, comun, pag, _ev, o) = min(elegibles, key=lambda e: (-e[0], e[1]))
+        if comun:
+            razon = f"tienen {comun} códigos o fechas iguales" + (f" y {an[t.id].n_paginas} páginas cada uno" if an[t.id].n_paginas == an[o.id].n_paginas
+                                                                  else f" ({an[o.id].n_paginas} y {an[t.id].n_paginas} páginas)")
+        else:
+            razon = f"tienen casi las mismas páginas ({an[o.id].n_paginas} y {an[t.id].n_paginas})"
+        t.rol, t.par, t.par_razon = "traduccion", o.id, razon
+        ocupados.add(o.id)
+    for t in pendientes:
+        e = empatados(t) if not t.par else []
+        if len(e) > 1:
+            avisos.append(f"«{nombre(t)}» se parece casi igual a «{nombre(e[0][4])}» y a «{nombre(e[1][4])}»: dime de cuál es la traducción en «✏️ Corregir un documento».")
+
+    # --- 2) lo que la persona subió como traducción y no se pudo emparejar por el parecido: el único candidato de su ítem y, si no, el único de todo el trámite
+    libres = [o for o in originales if o.id not in ocupados and necesita_traduccion(an[o.id], o) is not False]
+    for t in [t for t in declaradas if not t.par]:
+        lt = [o for o in libres if o.id not in ocupados and mismo_item(t, o) and numero_item(t) is not None and numero_item(o) is not None and not contradice(t, o)]
+        if len(lt) == 1 and len([x for x in declaradas if not x.par and numero_item(x) == numero_item(t)]) == 1:
+            t.par, t.par_razon = lt[0].id, "es el único documento de ese ítem que falta traducir"
+            ocupados.add(lt[0].id)
+    sin_par = [t for t in declaradas if not t.par]
+    libres = [o for o in libres if o.id not in ocupados]
+    if len(sin_par) == 1 and len(libres) == 1 and not contradice(sin_par[0], libres[0]) and (mismo_item(sin_par[0], libres[0]) or sin_par[0].origen not in ("numero", "manual")):
+        sin_par[0].par, sin_par[0].par_razon = libres[0].id, "es el único documento que falta traducir"
+        ocupados.add(libres[0].id)
+
+    # --- 3) la traducción toma el ítem de su original (su nombre puede no decir nada)
+    for t in act:
+        if t.rol != "traduccion" or not t.par or t.par not in por_id:
+            continue
+        o = por_id[t.par]
+        if t.clave == o.clave:
+            continue
+        if t.origen in ("numero", "manual") and t.clave:
+            avisos.append(f"«{nombre(t)}» está en otro ítem que su original «{nombre(o)}»: revisa a cuál va.")
+            continue
+        t.clave, t.subtipo, t.origen, t.confianza = o.clave, o.subtipo, "par", "alta"
+        t.razon = f"es la traducción de «{nombre(o)}»: va en su mismo ítem"
     return avisos
 
 
@@ -729,15 +938,18 @@ def sufijo_idioma(an: Analisis, a: Asignacion) -> str:
         otros = [k for k in (an.idioma.idiomas if an.idioma_confiable else []) if k != "es"]
         return f"{otros[0].upper()}-ES" if otros else "ES"
     cod, _ = idioma_de(an, a)
-    if cod in ("", "es"):
-        return nom.sufijo if (nom.sufijo == "ES" and not a.idioma) or (not cod and nom.sufijo) else ""
+    if cod == "es":
+        return ""                                                   # un original en español no lleva sufijo (el «ES» es de las traducciones)
+    if not cod:
+        return nom.sufijo or ""
     if nom.sufijo and ni.codigo_de_sufijo(nom.sufijo) == cod:
         return nom.sufijo                                           # se respeta como lo escribió la persona («JA», «CN»…)
     return cod.upper()
 
 
-def nombre_dossier(plan: "nt.Plan", an: Analisis, a: Asignacion, letra: str) -> str:
-    """«4. CVL FDA APOSTILLADO EN.pdf» · «9.A EVALUACIÓN DE DESEMPEÑO ES.pdf»."""
+def nombre_dossier(plan: "nt.Plan", an: Analisis, a: Asignacion, letra: str, descripcion: str = "") -> str:
+    """«4. CVL FDA APOSTILLADO EN.pdf» · «9.A EVALUACIÓN DE DESEMPEÑO ES.pdf». `descripcion`: la de su original, para la traducción (el nombre del archivo de una
+    traducción puede no decir nada: depende de la plataforma con que se tradujo)."""
     if a.clave == SIGLA_CESION:
         num = "0"
     else:
@@ -745,7 +957,7 @@ def nombre_dossier(plan: "nt.Plan", an: Analisis, a: Asignacion, letra: str) -> 
         num = str(it.n) if it else "0"
     pref = f"{num}.{letra}" if letra else f"{num}."
     suf = sufijo_idioma(an, a)
-    nombre = f"{pref} {descripcion_doc(an, a)}" + (f" {suf}" if suf else "")
+    nombre = f"{pref} {descripcion or descripcion_doc(an, a)}" + (f" {suf}" if suf else "")
     return limpiar_nombre(nombre) + "." + (an.ext or "pdf")
 
 
@@ -770,8 +982,10 @@ def nombres_dossier(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Anal
     por_item = docs_por_item(plan, asigs, an)
     for n in sorted(por_item):
         letras = letras_por_documento(por_item[n], an)
+        por_id = {a.id: a for a in por_item[n]}
         for a in por_item[n]:
-            res[a.id] = _unico(nombre_dossier(plan, an[a.id], a, letras.get(a.id, a.letra)), usados)
+            o = por_id.get(a.par) if a.rol == "traduccion" else None
+            res[a.id] = _unico(nombre_dossier(plan, an[a.id], a, letras.get(a.id, a.letra), descripcion_doc(an[o.id], o) if o else ""), usados)
     for a in asigs:                                                  # la cesión de tarifa va suelta, con su 0.
         if a.incluir and a.clave == SIGLA_CESION and a.id in an:
             res[a.id] = _unico(nombre_dossier(plan, an[a.id], a, ""), usados)
@@ -954,12 +1168,13 @@ def tabla_documentos(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Ana
         x = an[a.id]
         it = _item_de(plan, a)
         nt_ = necesita_traduccion(x, a)
+        o = next((y for y in asigs if y.id == a.par and y.id in an), None) if a.rol == "traduccion" and a.par else None
         filas.append({
             "Archivo": x.nombre, "Ítem": (f"{it.n}. {it.titulo[:48]}" if it else ("0. Cesión de tarifa" if a.clave == SIGLA_CESION else "— sin asignar —")),
             "Tipo": "Traducción" if a.rol == "traduccion" else "Original", "Idioma": etiqueta_idioma(x, a),
             "Se traduce": "—" if a.rol == "traduccion" else ("Sí" if nt_ else "No" if nt_ is False else "?"),
             "Revisión": veredicto_de(a, veredictos or {}) or "sin revisar", "Páginas": x.n_paginas, "Cómo quedará en el DOSSIER": nombres.get(a.id, ""),
-            "Cómo lo reconocí": f"{a.origen or '—'} ({a.confianza or '—'})"})
+            "Cómo lo reconocí": (f"traducción de «{an[o.id].nombre}»: {a.par_razon or 'elegido por ti'}" if o else f"{a.origen or '—'} ({a.confianza or '—'})")})
     return filas
 
 

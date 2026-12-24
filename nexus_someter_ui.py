@@ -223,8 +223,8 @@ def _indice_item(ops: List[Tuple[str, str, str]], a: "ns.Asignacion") -> int:
 #  Incorporar archivos
 # =============================================================================================
 def _actualizar(S: dict, plan: "nt.Plan"):
-    """Vuelve a emparejar originales y traducciones (respeta lo que la persona fijó a mano)."""
-    ns.emparejar(plan, S["asigs"], S["an"])
+    """Vuelve a emparejar originales y traducciones por su contenido (respeta lo que la persona fijó a mano) y guarda los avisos."""
+    S["avisos_par"] = ns.emparejar(plan, S["asigs"], S["an"])
 
 
 def _extension(nombre: str) -> str:
@@ -449,7 +449,10 @@ def _paso_documentos(ctx: dict, S: dict, plan: "nt.Plan"):
     filas = ns.tabla_documentos(plan, S["asigs"], S["an"], veredictos)
     st.dataframe(_tabla(filas), hide_index=True, use_container_width=True)
     st.caption("«Revisión» sale de lo que dijeron los agentes de documento en la 🗂️ Mesa de trámite (si subes allí el mismo archivo) o de lo que marques aquí. "
-               "«Cómo lo reconocí»: por el número del nombre o por palabras del contenido, con su confianza.")
+               "«Cómo lo reconocí»: por el número del nombre o por palabras del contenido, con su confianza. Qué es traducción de qué lo decide el contenido "
+               "(idioma, fechas, números y códigos que se conservan, páginas), nunca el nombre del archivo.")
+    for av in S.get("avisos_par") or []:
+        st.info(av)
 
     # ---- revisión
     sin_marcar = [a for a in S["asigs"] if a.incluir and a.rol != "traduccion" and ns.veredicto_de(a, veredictos) not in (ncv.SIRVE, ncv.NO_SIRVE)]
@@ -710,8 +713,12 @@ def _paso_traducciones(ctx: dict, S: dict, plan: "nt.Plan", est: "ns.Estado"):
         o = next((x for x in S["asigs"] if x.id == t.par), None)
         it = ns._item_de(plan, t)
         filas.append({"Traducción": S["an"][t.id].nombre, "Ítem": f"{it.n}. {it.titulo[:40]}" if it else "— sin asignar —", "Traduce a": S["an"][o.id].nombre if o else "⚠️ sin original",
-                      "Págs. original": S["an"][o.id].n_paginas if o else "", "Págs. traducción": S["an"][t.id].n_paginas, "Idioma": ns.etiqueta_idioma(S["an"][t.id], t)})
+                      "Págs. original": S["an"][o.id].n_paginas if o else "", "Págs. traducción": S["an"][t.id].n_paginas, "Idioma": ns.etiqueta_idioma(S["an"][t.id], t),
+                      "Por qué se emparejó": ("elegido por ti" if t.par_manual else t.par_razon) if o else ""})
     st.dataframe(_tabla(filas), hide_index=True, use_container_width=True)
+    st.caption("Se emparejan por el contenido: códigos y fechas iguales y páginas (no por el nombre del archivo, que depende de la plataforma con que traduces).")
+    for av in S.get("avisos_par") or []:
+        st.info(av)
     sin_par = [t for t in trads if not t.par]
     if sin_par:
         st.warning("Hay traducciones sin original: " + "; ".join(S["an"][t.id].nombre for t in sin_par) + ". Dime de cuál es en «✏️ Corregir un documento» (paso ②).")
