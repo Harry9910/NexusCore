@@ -3,8 +3,8 @@
 nexus_desc.py — Agente «Descripción del dispositivo» (anexo 8 · Art. 18, literal c, Decreto 4725 de 2005). Sin Streamlit.
 
 El formato pide la descripción del dispositivo: indicaciones, contraindicaciones, advertencias, componentes principales, accesorios y relación con
-los pacientes, más la presentación comercial. Se cumple con el CATÁLOGO (lo ideal) o con el inserto / instrucciones de uso / manual / ficha técnica (el
-inserto también se pide en el numeral 14). El idioma no cuenta: las traducciones se hacen al final.
+los pacientes, más la presentación comercial. Se cumple con el CATÁLOGO (lo ideal) o con el inserto / instrucciones de uso / manual / ficha técnica. En Tree
+los insertos y los manuales van en ESTE numeral (el 14 lleva solo las etiquetas). El idioma no cuenta: las traducciones se hacen al final.
 
 Todas las referencias que amparará el trámite (las que ya se confirmaron en el CVL) se buscan en el texto de TODO el documento, sin IA y página por
 página: el catálogo debe traerlas todas; en un inserto o un manual basta con que estén las que correspondan (queda «por revisar» si falta alguna).
@@ -204,8 +204,9 @@ def _c_tipo(c: dict) -> Criterio:
     if t == "catalogo":
         return Criterio(n, nombre, OK, f"Es un catálogo{titulo}: es lo ideal para este numeral.", None)
     if t in ("inserto", "manual", "ficha_tecnica"):
-        return Criterio(n, nombre, OK, f"Es {ETIQUETA_TIPO[t].lower()}{titulo}: sirve para describir el dispositivo, aunque lo ideal para este numeral es el catálogo "
-                                       "(el inserto también se pide en el numeral 14).", None)
+        # los insertos y manuales van en el numeral 8; en el 14 van solo las etiquetas
+        donde = " Los insertos y manuales van en este numeral (en el 14 van solo las etiquetas)." if t in ("inserto", "manual") else ""
+        return Criterio(n, nombre, OK, f"Es {ETIQUETA_TIPO[t].lower()}{titulo}: sirve para describir el dispositivo, aunque lo ideal para este numeral es el catálogo.{donde}", None)
     if t == "folleto":
         return Criterio(n, nombre, REV, f"Es un folleto{titulo}: confirma que trae la descripción completa del dispositivo (uso, componentes, advertencias).", None)
     if t == "no_describe":
@@ -364,8 +365,8 @@ ESPEC = nd.Espec(
     max_paginas=MAX_PAGINAS_DOC, max_bytes=MAX_BYTES_DOC, preparar_ia=_preparar_ia)
 
 REGLAS = (
-    "1. Es un documento que describe el dispositivo: catálogo (lo ideal), inserto o instrucciones de uso, manual o ficha técnica. Una hoja que compara con la "
-    "competencia queda «por revisar» (mejor fuera de este anexo).",
+    "1. Es un documento que describe el dispositivo: catálogo (lo ideal), inserto o instrucciones de uso, manual o ficha técnica. Los insertos y los manuales van "
+    "en este numeral (en el 14 van solo las etiquetas). Una hoja que compara con la competencia queda «por revisar» (mejor fuera de este anexo).",
     "2. Es del fabricante del trámite: su nombre aparece en el texto del documento.",
     "3. Describe el producto del trámite: su nombre aparece en el texto del documento.",
     "4. Trae las referencias del trámite (las que se confirmaron en el CVL): se buscan en TODO el texto, sin IA. El catálogo debe traerlas todas (si faltan, "

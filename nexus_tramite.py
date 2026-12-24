@@ -266,10 +266,10 @@ def _items_producto(e: Entrada) -> Tuple[List[ItemAnexo], List[str]]:
             elif s == "VIDA UTIL":
                 it.estado, it.aplica = COND, True
                 it.condicion = "Si declara vida útil: estudios de estabilidad. Si no la declara: carta aclaratoria del fabricante de que no aplica."
-            elif s == "ETIQUETAS INSERTOS" and fam == "DM":
-                it.nota = ("Criterio de Tree: en este numeral van las etiquetas; los insertos y manuales van en el numeral 8. Con unas 7 etiquetas del fabricante basta aunque "
+            elif s == "ETIQUETAS INSERTOS":
+                it.nota = ("Criterio de Tree: en este numeral van solo las etiquetas; los insertos y manuales van en el numeral 8. Con unas 7 etiquetas del fabricante basta aunque "
                            "sean muchas referencias; una etiqueta por cada importador y una por cada acondicionador.")
-            elif s == "DESCRIPCION DM":
+            elif s in ("DESCRIPCION DM", "DESCRIPCION EB"):
                 it.nota = ("Lo ideal es el catálogo (debe traer todas las referencias confirmadas en el CVL); el inserto o el manual también sirven (criterio de Tree: "
                            "los insertos y manuales van en este numeral).")
             elif s == "INFO CIENTIFICA":

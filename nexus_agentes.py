@@ -81,7 +81,7 @@ CRITERIOS_TREE = {
     "ESTUDIOS TECNICOS": "El COA (certificado de análisis, numeral 9) se pide siempre.",
     "MET ESTERILIZACION": "Si aplica, carta del fabricante con el método; si no aplica, carta que diga que el producto no lo requiere y que cumplen los protocolos "
                           "de limpieza y desinfección (hay un modelo bilingüe en «5. DOCUMENTOS MODELO»).",
-    "ETIQUETAS INSERTOS": "En el numeral 14 van solo las etiquetas; los insertos y manuales van en el numeral 8 (dispositivos médicos).",
+    "ETIQUETAS INSERTOS": "En el numeral 14 van solo las etiquetas; los insertos y manuales van en el numeral 8 (criterio de Tree, para dispositivos médicos y equipos biomédicos).",
 }
 
 
@@ -177,7 +177,8 @@ _DOCUMENTOS = (
      "Revisa la carta con que el fabricante autoriza al importador: quién la firma, a quién autoriza y para qué, su vigencia y que cubra el producto y las referencias del trámite.",
      "Las autorizaciones del fabricante se revisan a mano: el plan las sigue pidiendo, pero no hay revisión automática."),
     ("descripcion", ("DESCRIPCION DM", "DESCRIPCION EB"), "nexus_desc", "📘 Descripción del dispositivo — catálogo o inserto",
-     "Revisa el catálogo (lo ideal) o el inserto: que sea del fabricante y del producto, que traiga todas las referencias del trámite y los datos que pide el formato.",
+     "Revisa el catálogo (lo ideal) o el inserto o manual (en Tree van aquí, en el numeral 8; el 14 es solo de etiquetas): que sea del fabricante y del producto, "
+     "que traiga todas las referencias del trámite y los datos que pide el formato.",
      "El catálogo o el inserto se revisa a mano: el plan lo sigue pidiendo, pero no hay revisión automática."),
     ("estudios_tecnicos", ("ESTUDIOS TECNICOS",), "nexus_anexos", "🧪 Estudios técnicos — COA y verificación/validación",
      "Revisa el certificado de análisis (COA, que se pide siempre) y el resumen de verificación y validación del diseño: parámetros con su especificación, resultados, conclusión, fecha y firma.",
@@ -196,7 +197,7 @@ _DOCUMENTOS = (
      "La vida útil se revisa a mano: el plan la sigue pidiendo, pero no hay revisión automática."),
     ("etiquetas", ("ETIQUETAS INSERTOS",), "nexus_etq", "🏷️ Etiquetas",
      "Revisa las etiquetas del fabricante, del importador y del acondicionador: datos completos y que coincidan con el trámite. Con unas pocas del fabricante basta; "
-     "una por importador y una por acondicionador.",
+     "una por importador y una por acondicionador. Los insertos y manuales no van aquí: van en el numeral 8.",
      "Las etiquetas se revisan a mano: el plan las sigue pidiendo, pero no hay revisión automática."),
     ("info_cientifica", ("INFO CIENTIFICA",), "nexus_anexos", "🔬 Información científica",
      "Revisa la evaluación biológica (ISO 10993), las pruebas eléctricas y de compatibilidad electromagnética (IEC 60601) o la literatura indexada, según el producto.",

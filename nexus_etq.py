@@ -4,7 +4,8 @@ nexus_etq.py — Agente «Etiquetas» (anexo 14 · Art. 18, literal g, Decreto 4
 
 El formato pide, para un producto importado: A) las etiquetas originales del fabricante (nombre del producto o referencia, nombre y domicilio del
 fabricante, símbolos); B) el sticker del importador (nombre del producto, modelo o referencia, nombre y dirección del importador —la que está en el CCAA,
-con ciudad y país— y número de registro sanitario) y, si hay acondicionador, la etiqueta del acondicionador; C) el inserto en castellano.
+con ciudad y país— y número de registro sanitario) y, si hay acondicionador, la etiqueta del acondicionador. El formato también nombra (C) el inserto en
+castellano, pero en Tree el numeral 14 lleva SOLO las etiquetas: los insertos y los manuales van en el numeral 8 (descripción del dispositivo).
 
 NO hace falta una etiqueta por referencia:
     · fabricante: unas pocas por formato o familia bastan (aunque el trámite ampare 100 referencias, con unas 7 alcanza);
@@ -13,7 +14,7 @@ NO hace falta una etiqueta por referencia:
 Lo que sí se comprueba es que las empresas y las referencias que muestran las etiquetas sean las del trámite (las que están en el CVL y en el CCAA).
 
 La IA solo LEE cada etiqueta (de quién es, qué dice, en qué página, con cita literal). Quien decide son las reglas de abajo:
-    1. Es un documento de etiquetas (o un inserto).
+    1. Es un documento de etiquetas (un inserto o un manual no sirve aquí: va en el numeral 8).
     2. Las etiquetas del fabricante están completas: producto o referencia, fabricante con domicilio, símbolos.
     3. Las etiquetas del importador están completas: producto, modelo o referencia, importador con dirección (ciudad y país) y registro sanitario
        («INVIMA XXXX» sirve mientras sale la resolución).
@@ -48,7 +49,7 @@ PATRON_IA = (r"fabricante|manufactur|importado por|imported by|importador|import
              r"simbolo|symbol|made in|fabricado")
 
 CRITERIOS = (
-    (1, "Es un documento de etiquetas (o un inserto)"),
+    (1, "Es un documento de etiquetas (los insertos van en el 8)"),
     (2, "Etiquetas del fabricante completas"),
     (3, "Etiquetas del importador completas"),
     (4, "Etiquetas del acondicionador completas"),
@@ -231,8 +232,8 @@ def _c_tipo(c: dict, labs: List[dict]) -> Criterio:
         return Criterio(n, nombre, OK, f"Trae etiquetas{titulo}: " + (", ".join(partes) if partes else "ninguna del fabricante, el importador ni el acondicionador") +
                         (f" y {otras} de otro tipo" if otras else "") + f"{total}.", next((e["pagina"] for e in labs if e.get("pagina")), None))
     if t == "inserto":
-        return Criterio(n, nombre, OK, f"Es un inserto o instrucciones de uso{titulo}: el formato lo pide en este numeral (C). También sirve para el numeral 8.", None)
-    return Criterio(n, nombre, MAL, f"No es un documento de etiquetas ni un inserto{titulo}.", None)
+        return Criterio(n, nombre, MAL, f"Es un inserto o instrucciones de uso{titulo}: en el numeral 14 van solo las etiquetas. El inserto va en el numeral 8 (descripción del dispositivo).", None)
+    return Criterio(n, nombre, MAL, f"No es un documento de etiquetas{titulo}. Aquí van solo las etiquetas (los insertos y manuales van en el numeral 8).", None)
 
 
 def _c_completas(i: int, k: str, c: dict, labs: List[dict]) -> Criterio:
@@ -396,8 +397,11 @@ def resumen_conjunto(resultados: List[Tuple[str, ResultadoDoc]], esperado: Optio
     """Lo que cubren, juntos, los documentos del anexo 14: etiquetas del fabricante, una del importador de cada importador y una del acondicionador de cada uno."""
     esp = nd.normalizar_esperado(esperado)
     utiles = [(n, r) for n, r in resultados if not r.error and r.veredicto != nd.NO_SIRVE and r.campos]
+    # los insertos no van en el 14 (no cuentan como documento útil de este anexo): se avisa que su lugar es el numeral 8
+    ins = [n for n, r in resultados if not r.error and r.campos and r.campos.get("tipo") == "inserto"]
+    aviso_ins = [(REV, f"Hay inserto ({', '.join(ins[:3])}) en este numeral: en el 14 van solo las etiquetas; el inserto y los manuales van en el numeral 8.")] if ins else []
     if not utiles:
-        return []
+        return aviso_ins
     todas = [(n, e) for n, r in utiles for e in (r.campos.get("etiquetas_final") or [])]
     out: List[Tuple[str, str]] = []
     # fabricante
@@ -433,10 +437,7 @@ def resumen_conjunto(resultados: List[Tuple[str, ResultadoDoc]], esperado: Optio
             nombres = sorted({e["empresa"] for e in propias if e["empresa"]})
             out.append((NA, f"Hay etiqueta(s) del {tit} ({'; '.join(nombres) or 'sin nombre'}); escribe " + ("los importadores" if kind == "importador" else "los acondicionadores") +
                         " en «Datos del trámite» para comprobar que hay una por cada uno."))
-    ins = [n for n, r in utiles if r.campos.get("tipo") == "inserto"]
-    if ins:
-        out.append((NA, f"Hay inserto ({', '.join(ins[:3])}): el formato lo pide en este numeral (C); también sirve para el numeral 8."))
-    return out
+    return out + aviso_ins
 
 
 # =============================================================================================
@@ -492,11 +493,12 @@ ESPEC = nd.Espec(
         nd.Campo("empresas_acondicionador", "Acondicionador(es) que dicen las etiquetas (separa con «;»)"),
         nd.Campo("empresas_fabricante", "Fabricante(s) que dicen las etiquetas (separa con «;»)")),
     etiquetas=(("tipo", "Tipo de documento"), ("titulo", "Título"), ("n_total", "Etiquetas en el documento"), ("notas", "Notas de la lectura")),
-    datos_tabla=datos_tabla, archivo_etiqueta="Etiquetas o inserto (PDF)", usa_fecha=False, resumen_conjunto=resumen_conjunto,
+    datos_tabla=datos_tabla, archivo_etiqueta="Etiquetas (PDF)", usa_fecha=False, resumen_conjunto=resumen_conjunto,
     max_paginas=MAX_PAGINAS_DOC, max_bytes=MAX_BYTES_DOC, preparar_ia=_preparar_ia)
 
 REGLAS = (
-    "1. Es un documento de etiquetas (o un inserto). Un documento que no es ni lo uno ni lo otro no sirve.",
+    "1. Es un documento de etiquetas. En el numeral 14 van solo las etiquetas: el inserto y los manuales van en el numeral 8 (descripción del dispositivo), así "
+    "que un inserto aquí no sirve.",
     "2. Etiquetas del fabricante completas: nombre del producto o referencia, nombre y domicilio del fabricante y símbolos.",
     "3. Etiquetas del importador completas: nombre del producto, modelo o referencia, nombre y dirección del importador (con ciudad y país) y número de registro "
     "sanitario («INVIMA XXXX» sirve mientras sale la resolución).",

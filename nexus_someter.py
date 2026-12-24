@@ -214,8 +214,9 @@ _REGLAS: Dict[str, List[Tuple[str, float, float]]] = {
              r"registro unico empresarial|business registration certificate", 0, 4)],
     "CCAA": [(r"\bccaa\b|capacidad de almacenamiento|\bbpm\b|buenas practicas de manufactura|almacenamiento y acondicionamiento", 5, 0),
              (r"capacidad de almacenamiento|almacenamiento y o acondicionamiento|almacenamiento y acondicionamiento|buenas practicas de manufactura|\bccaa\b", 0, 5)],
-    "DESCRIPCION": [(r"catalogo|catalog|catalogue|brochure|folleto|ficha tecnica|datasheet|data sheet|descripcion del|manual|inserto|\bifu\b|instructions for use|"
-                     r"instrucciones de uso|user guide|operation manual|especificaciones|specifications?", 4, 0),
+    # Los insertos, prospectos y manuales van en el numeral 8 (en el 14 van solo las etiquetas)
+    "DESCRIPCION": [(r"catalogo|catalog|catalogue|brochure|folleto|ficha tecnica|datasheet|data sheet|descripcion del|manual|inserto|prospecto|package insert|\binsert\b|\bifu\b|"
+                     r"instructions for use|instrucciones de uso|user guide|operation manual|especificaciones|specifications?", 4, 0),
                     (r"product catalog|catalogo|catalogue|instructions for use|user manual|operator s manual|manual de usuario|manual del usuario|ficha tecnica", 0, 3)],
     "ETIQUETAS INSERTOS": [(r"etiqueta|label|labeling|labelling|rotulo|artes|packaging|empaque|\bcaja\b|\bbox\b|\budi\b", 5, 0)],
     "ESTUDIOS TECNICOS": [(r"estudios tecnicos|comprobaciones analiticas|\bcoa\b|certificate of analysis|certificado de analisis|test report|informe de ensayo|informe de prueba|"
@@ -553,6 +554,24 @@ def raiz(an: Analisis, a: Asignacion) -> str:
     return re.sub(r"\s+", " ", _RE_PALABRAS_TRAD.sub(" ", _norm(base))).strip()
 
 
+# Palabras que dicen QUÉ clase de documento es: un catálogo no es la traducción de un inserto, aunque los dos estén en el numeral 8
+_CLASES_DOC = (("catalogo", r"catalogo|catalog|catalogue|brochure|folleto|datasheet|ficha tecnica"),
+               ("inserto", r"inserto|prospecto|insert|ifu|instrucciones de uso|instructions for use"),
+               ("manual", r"manual|guia de usuario|user guide"),
+               ("etiqueta", r"etiqueta|label|rotulo"))
+
+
+def clases_doc(an: Analisis, a: Asignacion) -> set:
+    t = raiz(an, a)
+    return {c for c, pat in _CLASES_DOC if re.search(r"\b(?:" + pat + r")", t)}
+
+
+def clases_compatibles(an: Dict[str, Analisis], x: Asignacion, y: Asignacion) -> bool:
+    """False si los dos nombres dicen claramente que son documentos de distinta clase (catálogo / inserto / manual / etiqueta)."""
+    cx, cy = clases_doc(an[x.id], x), clases_doc(an[y.id], y)
+    return not (cx and cy and cx.isdisjoint(cy))
+
+
 def _item_de(plan: "nt.Plan", a: Asignacion) -> Optional["nt.ItemAnexo"]:
     clave = "ERL" if a.clave == SIGLA_EXENCION else a.clave
     for it in plan.anexos:
@@ -589,6 +608,12 @@ def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis])
             cod, _f = idioma_de(an[x.id], x)
             return cod == "es" and not es_bilingue(an[x.id], x)
         # 1) un documento en español con la misma raíz que uno en otro idioma (o que dice «ES»/«TRAD») es su traducción
+        # (un original en otro idioma que ya tiene su traducción, por la raíz o porque la persona la emparejó, no se le ofrece a otro documento en español:
+        #  así un inserto que ya viene en español y lleva «ES» en el nombre no se confunde con la traducción del catálogo)
+        cubiertos = {t.par for t in lista if t.rol_manual and t.rol == "traduccion" and t.par}
+        for t in lista:
+            if (t.rol_manual and t.rol == "traduccion") or (not t.rol_manual and t.rol == "original" and en_espanol(t)):
+                cubiertos |= {o.id for o in lista if o is not t and extranjero(o) and raiz(an[o.id], o) == raiz(an[t.id], t)}
         for t in lista:
             if t.rol_manual or t.rol != "original" or not en_espanol(t):
                 continue
@@ -598,7 +623,7 @@ def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis])
             if igual:
                 t.rol = "traduccion"
             elif dice:
-                libres = [o for o in lista if o is not t and extranjero(o) and o.rol == "original"]
+                libres = [o for o in lista if o is not t and extranjero(o) and o.rol == "original" and o.id not in cubiertos and clases_compatibles(an, t, o)]
                 if len(libres) == 1:
                     t.rol = "traduccion"
         traducciones = [t for t in lista if t.rol == "traduccion"]
