@@ -6973,7 +6973,31 @@ else:
             "1.3 — Tipo de trámite que desea realizar", OPCIONES_TRAMITE, key="select_tramite_dossier"
         )
 
-        if tramite_elegido not in (OPCIONES_TRAMITE[0], OPCIONES_TRAMITE[4]):
+        # Registro nuevo (DM o EB): el recorrido guiado de Tree — carpeta DOSSIER en ZIP → traducciones → SOMETER → auditor.
+        _guiado_dossier = tramite_elegido in (OPCIONES_TRAMITE[0], OPCIONES_TRAMITE[2])
+        if _guiado_dossier:
+            _modo_dossier = st.radio(
+                "¿Cómo quieres trabajar?",
+                ["🧭 Guiado: DOSSIER → traducciones → SOMETER → auditor", "🧰 Herramientas sueltas (dossier foliado, como antes)"],
+                horizontal=True, key="modo_dossier",
+                help="El guiado arma la carpeta DOSSIER como la de Tree (en un ZIP), te pide las traducciones cuando es lo único que falta, arma SOMETER con un PDF por ítem y lo audita."
+            )
+            _guiado_dossier = _modo_dossier.startswith("🧭")
+
+        if _guiado_dossier:
+            try:
+                import nexus_someter_ui as _nxs_ui
+                _nxs_ui.render({
+                    "usuario": st.session_state.get("usuario_activo_real", ""),
+                    "tramite": 1 if tramite_elegido == OPCIONES_TRAMITE[0] else 3,
+                    "mesa": _contexto_mesa(),
+                    "registrar_log": registrar_log,
+                })
+            except ImportError as _e_nxs:
+                st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_idioma.py, nexus_someter.py, nexus_trad.py, nexus_auditor.py y nexus_someter_ui.py "
+                         "(y los que ya estaban: nexus_tramite.py, nexus_cvl.py, nexus_ocr.py, nexus_dossier.py, nexus_agentes.py, nexus_rostros.py y nexus_mesa_ui.py). "
+                         f"Detalle: {_e_nxs}")
+        elif tramite_elegido not in (OPCIONES_TRAMITE[0], OPCIONES_TRAMITE[4]):
             st.info(
                 "🚧 Este trámite todavía no está construido — por ahora tenemos "
                 "**(DM) Expedición de Registro Sanitario** y **Modificaciones Automáticas**. "

@@ -648,6 +648,7 @@ def _revisar_cvl(ctx: dict, datos: dict | None = None):
         if reg is None:
             continue
         res = ncv.evaluar_lectura(reg["lectura"], fecha, esperado, reg["ediciones"], reg["confirmado"])
+        reg["veredicto"] = res.veredicto                     # lo lee «Creación de Dossier» (paso guiado) para saber qué documentos ya sirven
         resultados.append((nombre, res))
         _mostrar_resultado(h, nombre, reg, res, fecha, esperado, usuario, ia)
     cobs = [x for _, r in resultados for x in r.cobertura if x["que"] == "Referencia"]
@@ -773,6 +774,7 @@ def _revisar_documento(ctx: dict, espec: nd.Espec, compartido: dict | None = Non
         if reg is None:
             continue
         res = nd.evaluar_lectura(espec, reg["lectura"], fecha, esperado, params, reg["ediciones"], reg["confirmado"])
+        reg["veredicto"] = res.veredicto                     # lo lee «Creación de Dossier» (paso guiado) para saber qué documentos ya sirven
         resultados.append((nombre, res))
         _mostrar_resultado_doc(espec, h, nombre, reg, res, usuario)
     if resultados:
@@ -986,6 +988,7 @@ def _organigrama_html(est: dict) -> str:
     docs = na.agentes_de(na.G_DOCUMENTO)
     construidos = [a for a in docs if a.construido]
     n_plan = len(docs) - len(construidos)
+    dossier = na.agentes_de(na.G_DOSSIER, True)
     calidad = na.agentes_de(na.G_CALIDAD)
     flecha = '<div class="flecha">▼</div>'
     html_ = ('<div class="mt-org">'
@@ -994,6 +997,8 @@ def _organigrama_html(est: dict) -> str:
              nodo(riesgo, "<small>según el riesgo, qué numerales corren</small>") + flecha +
              '<div class="fila">' + "".join(nodo(a) for a in construidos) +
              f'<div class="nodo off">📄 {n_plan} documentos más<small>por construir, de uno en uno</small></div></div>'
+             + (flecha + '<div class="nodo persona" style="border-style:dashed"><b>Dossier y SOMETER</b><small>arman la carpeta, revisan idiomas y traducciones y auditan lo que se radica</small></div>' + flecha +
+                '<div class="fila">' + "".join(nodo(a) for a in dossier) + '</div>' if dossier else "") +
              '<div style="height:10px"></div>'
              '<div class="nodo persona" style="border-style:dashed"><b>Estándar Semántico</b><small>equipo aparte de revisores del archivo de códigos</small></div>' + flecha +
              '<div class="fila">' + "".join(nodo(a) for a in calidad) + '</div></div>')
@@ -1081,7 +1086,8 @@ def render_panel_agentes(ctx: dict):
                    + ". Mientras estén apagados no revisan tus trámites y los resultados lo dicen (nunca aparece un ✅ de algo que no corrió).")
     st.markdown(_organigrama_html(est), unsafe_allow_html=True)
     descripciones = {na.G_GERENCIA: "Define qué hojas y qué anexos aplican a cada trámite.", na.G_RIESGO: "Según el riesgo, decide qué numerales corren.",
-                     na.G_DOCUMENTO: "Uno por tipo de documento, cada uno con sus parámetros.", na.G_CALIDAD: "Siete revisores independientes del archivo de códigos (Estándar Semántico)."}
+                     na.G_DOCUMENTO: "Uno por tipo de documento, cada uno con sus parámetros.",
+                     na.G_DOSSIER: "Arman la carpeta DOSSIER y la carpeta SOMETER, revisan idiomas y traducciones y auditan lo que se radica.", na.G_CALIDAD: "Siete revisores independientes del archivo de códigos (Estándar Semántico)."}
     for g in na.ORDEN_GRUPOS:
         ags = na.agentes_de(g, solo_construidos=True)
         st.markdown(f"##### {na.NOMBRE_GRUPO[g]}")

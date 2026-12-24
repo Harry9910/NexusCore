@@ -291,14 +291,26 @@ def _texto_folio(prefijo: str, n: int) -> str:
     return f"{prefijo} {n}".strip()
 
 
-def sellar_pdf(reader: PdfReader, folio_inicial: int, posicion: str = "inf_der", prefijo: str = "") -> List:
-    """Devuelve la lista de páginas ya selladas (objetos de pypdf) con folios consecutivos desde `folio_inicial`."""
+def _agregar(escritor: PdfWriter, pagina):
+    """Agrega la página al escritor y devuelve esa página, ya dentro de él (pypdf la devuelve; en versiones muy viejas hay que buscarla al final)."""
+    r = escritor.add_page(pagina)
+    return r if r is not None else escritor.pages[-1]
+
+
+def sellar_pdf(reader: PdfReader, folio_inicial: int, posicion: str = "inf_der", prefijo: str = "", escritor: Optional[PdfWriter] = None) -> List:
+    """Devuelve la lista de páginas ya selladas (objetos de pypdf) con folios consecutivos desde `folio_inicial`.
+    Las páginas se sellan una vez dentro de un escritor (`escritor`, que las deja agregadas, o uno temporal si no se da): desde pypdf 7 ya no se puede
+    cambiar el contenido de una página suelta de un lector."""
+    esc = escritor if escritor is not None else PdfWriter()
     paginas = list(reader.pages)
     contenidos = [(612, 792, _contenido_sello(p, _texto_folio(prefijo, folio_inicial + i), posicion)) for i, p in enumerate(paginas)]
     overlay = PdfReader(io.BytesIO(_pdf_raw(contenidos)))
+    selladas = []
     for p, ov in zip(paginas, overlay.pages):
-        p.merge_page(ov)
-    return paginas
+        pw = _agregar(esc, p)
+        pw.merge_page(ov)
+        selladas.append(pw)
+    return selladas
 
 
 # ----------------------------------------------------------------------------------------
@@ -426,21 +438,19 @@ def armar_dossier(anexos: List[dict], encabezado: dict, posicion_folio: str = "i
             cont = hoja_separadora(ancho, alto, encabezado, str(an["numero"]), an["titulo"], formatear_articulo(an.get("articulo", "")),
                                    items, _rango(an["ini"], an["fin"]), total_folios)
             sep_reader = PdfReader(io.BytesIO(_pdf_raw([(ancho, alto, cont)])))
-            sep_page = sep_reader.pages[0]
+            sep_page = _agregar(w, sep_reader.pages[0])
             if contar_separadoras:
                 # esta página sí lleva sello con su folio
                 sep_page.merge_page(PdfReader(io.BytesIO(_pdf_raw([(612, 792, _contenido_sello(sep_page, _texto_folio(prefijo_folio, an['folio_sep']), posicion_folio))]))).pages[0])
-            w.add_page(sep_page)
             pag_actual += 1
         pag_primera_doc = pag_actual
         hijos = []
         for d in an["docs"]:
-            paginas = sellar_pdf(d["reader"], d["ini"], posicion_folio, prefijo_folio)
+            paginas = sellar_pdf(d["reader"], d["ini"], posicion_folio, prefijo_folio, escritor=w)      # quedan agregadas a `w`, ya selladas
             quitados_doc = 0
             for p in paginas:
                 if quitar_vinculos:
                     quitados_doc += quitar_hipervinculos(p)
-                w.add_page(p)
             if quitados_doc:
                 vinculos_quitados += quitados_doc
                 docs_con_vinculos.append(d.get("nombre", "documento"))

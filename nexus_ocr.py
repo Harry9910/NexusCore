@@ -243,9 +243,9 @@ def ocr_pagina_tesseract(png: bytes, ruta: str, idiomas: str) -> str:
 #  OCR de un PDF
 # =============================================================================================
 def ocr_paginas(pdf_bytes: bytes, paginas: List[int], ocr_png: Optional[Callable[[bytes], str]] = None,
-                tiempo_total: float = TIEMPO_TOTAL_S) -> ncv.ResultadoOCR:
+                tiempo_total: float = TIEMPO_TOTAL_S, maximo: int = MAX_PAGINAS) -> ncv.ResultadoOCR:
     """Pasa por OCR las páginas pedidas (1 = la primera). Nunca lanza excepciones: si algo falla, `estado` y `detalle` lo dicen.
-    `ocr_png` (png -> texto) reemplaza a tesseract; sirve para las pruebas."""
+    `ocr_png` (png -> texto) reemplaza a tesseract; sirve para las pruebas. `maximo`: cuántas páginas se leen como máximo (por defecto MAX_PAGINAS)."""
     t0 = time.monotonic()
     r = ncv.ResultadoOCR(n_pedidas=len(paginas))
     if not paginas:
@@ -262,11 +262,11 @@ def ocr_paginas(pdf_bytes: bytes, paginas: List[int], ocr_png: Optional[Callable
     except Exception as e:                                                  # noqa: BLE001
         r.estado, r.detalle = "fallo", f"No se pudo abrir el PDF para el OCR ({type(e).__name__})."
         return r
-    hechas, errores, omitidas = 0, 0, max(0, len(paginas) - MAX_PAGINAS)
+    hechas, errores, omitidas = 0, 0, max(0, len(paginas) - maximo)
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=TRABAJADORES) as ex:
             futuros: Dict[concurrent.futures.Future, int] = {}
-            for n in paginas[:MAX_PAGINAS]:
+            for n in paginas[:maximo]:
                 if time.monotonic() - t0 > tiempo_total:
                     omitidas += 1
                     continue
@@ -298,9 +298,10 @@ def ocr_paginas(pdf_bytes: bytes, paginas: List[int], ocr_png: Optional[Callable
     return r
 
 
-def lanzar(pdf_bytes: bytes, paginas: List[int]) -> concurrent.futures.Future:
-    """Pone a correr el OCR en segundo plano (mientras la IA lee) y devuelve algo con `.result()`."""
+def lanzar(pdf_bytes: bytes, paginas: List[int], maximo: int = MAX_PAGINAS) -> concurrent.futures.Future:
+    """Pone a correr el OCR en segundo plano (mientras la IA lee) y devuelve algo con `.result()`.
+    `maximo` mayor que MAX_PAGINAS (para un documento que hay que leer entero, como el CVL con su traducción) amplía también el tiempo disponible."""
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    futuro = ex.submit(ocr_paginas, pdf_bytes, paginas)
+    futuro = ex.submit(ocr_paginas, pdf_bytes, paginas, None, max(TIEMPO_TOTAL_S, 10 * maximo), maximo)
     ex.shutdown(wait=False)
     return futuro

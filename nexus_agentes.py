@@ -24,9 +24,9 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from typing import Callable, Dict, List, Optional, Tuple
 
-G_GERENCIA, G_RIESGO, G_DOCUMENTO, G_CALIDAD = "gerencia", "riesgo", "documento", "calidad"
-NOMBRE_GRUPO = {G_GERENCIA: "Gerencia", G_RIESGO: "Riesgo", G_DOCUMENTO: "Agentes de documento", G_CALIDAD: "Revisores del Estándar Semántico"}
-ORDEN_GRUPOS = (G_GERENCIA, G_RIESGO, G_DOCUMENTO, G_CALIDAD)
+G_GERENCIA, G_RIESGO, G_DOCUMENTO, G_DOSSIER, G_CALIDAD = "gerencia", "riesgo", "documento", "dossier", "calidad"
+NOMBRE_GRUPO = {G_GERENCIA: "Gerencia", G_RIESGO: "Riesgo", G_DOCUMENTO: "Agentes de documento", G_DOSSIER: "Dossier y SOMETER", G_CALIDAD: "Revisores del Estándar Semántico"}
+ORDEN_GRUPOS = (G_GERENCIA, G_RIESGO, G_DOCUMENTO, G_DOSSIER, G_CALIDAD)
 
 ACTIVO, PLANEADO = "activo", "planeado"
 
@@ -213,6 +213,21 @@ _DOCUMENTOS = (
 )
 
 
+# Agentes del DOSSIER y del SOMETER (no leen un documento: arman, revisan idiomas y traducciones y auditan la carpeta final). Misma regla que los de documento:
+# solo figuran como construidos si su módulo se importa y trae sus reglas. (clave, módulo, nombre, resumen, de quién recibe, qué pasa si se apaga)
+_DOSSIER_AGENTES = (
+    ("armador", "nexus_someter", "📁 Armador del DOSSIER y SOMETER",
+     "Reconoce cada documento, arma la carpeta DOSSIER como la de Tree (en un ZIP), te pide las traducciones cuando solo faltan ellas y arma la carpeta SOMETER con un solo PDF por ítem.",
+     ("mesa", "riesgo"), "La pantalla guiada no arma nada: el DOSSIER y el SOMETER se arman a mano o con las herramientas sueltas de «Creación de Dossier»."),
+    ("traducciones", "nexus_trad", "🌐 Idiomas y traducción oficial",
+     "Detecta el idioma de cada documento, empareja cada traducción con su original y revisa que la traducción del CVL sea oficial (constancia del traductor oficial, firma y sello).",
+     ("armador",), "No se revisan los idiomas ni la traducción oficial: el auditor lo dice y no da ese punto por cumplido."),
+    ("auditor_someter", "nexus_auditor", "🧾 Auditor de SOMETER",
+     "Relee la carpeta SOMETER como se subiría a la Oficina Virtual: archivos, ítems, folios contra el formulario, idiomas y traducción oficial del CVL. Dice si está lista para radicar.",
+     ("armador", "traducciones"), "SOMETER se entrega sin la auditoría final."),
+)
+
+
 def _reglas_modulo(modulo: str, clave: str) -> Tuple[str, ...]:
     """Las reglas que el propio módulo del agente declara (`REGLAS`, o un diccionario clave -> reglas). Vacío si el módulo no se puede importar."""
     try:
@@ -296,6 +311,11 @@ def _construir_registro() -> List[Agente]:
         num = " · ".join(f"{fam} {_rangos(d[fam])}" for fam in ("DM", "EB") if d[fam])
         ag.append(Agente(_slug(sigla), f"📄 {d['titulo']}", G_DOCUMENTO, "Todavía no existe: se construye cuando definamos sus criterios.", (),
                          ("mesa", "riesgo"), "(Aún no existe.)", estado=PLANEADO, numerales=num, criterios_tree=CRITERIOS_TREE.get(sigla, "")))
+    # agentes del DOSSIER y del SOMETER (van después de los de documento: arman con lo que ellos revisaron)
+    for clave, modulo, nombre, resumen, recibe, si_apaga in _DOSSIER_AGENTES:
+        reglas = _reglas_modulo(modulo, clave)
+        if reglas:
+            ag.append(Agente(clave, nombre, G_DOSSIER, resumen, reglas, recibe, si_apaga, usa_ia=False))
     for clave, nombre, desc in _revisores_calidad():
         ag.append(Agente(clave, nombre, G_CALIDAD, desc, (desc,), (),
                          "Este revisor no corre y sus hallazgos no aparecen en el informe." if clave != CLAVE_AUDITOR

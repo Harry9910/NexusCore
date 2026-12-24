@@ -31,6 +31,7 @@ PALETAS: Dict[str, Tuple[str, str, str, str, str]] = {
     "gerencia": ("#dbeafe", "#93c5fd", "#1e3a8a", "#172554", "#f59e0b"),
     "riesgo": ("#ffedd5", "#fdba74", "#9a3412", "#7c2d12", "#dc2626"),
     "documento": ("#ccfbf1", "#5eead4", "#0f766e", "#134e4a", "#0ea5e9"),
+    "dossier": ("#fef3c7", "#fcd34d", "#92400e", "#78350f", "#2563eb"),
     "calidad": ("#ede9fe", "#c4b5fd", "#6d28d9", "#4c1d95", "#16a34a"),
 }
 PALETA_NEUTRA = ("#f1f5f9", "#cbd5e1", "#64748b", "#475569", "#94a3b8")
@@ -75,6 +76,9 @@ PERSONAJES: Dict[str, Tuple[str, str, str, str, Tuple[str, ...], str]] = {
     "analisis_riesgos":   ("Ariel",   "ondas",     "#4a2f1b", "#e0ac69", ("casco",),                   "documento"),
     "lista_normas":       ("Norma",   "largo",     "#7a4a2a", "#f1c27d", ("gafas_cuadradas",),         "documento"),
     "hist_comercial":     ("Hernán",  "rizado",    "#b5651d", "#8d5524", (),                           "documento"),
+    "armador":         ("Armando", "corto",     "#7a4a2a", "#e0ac69", ("casco",),                          "dossier"),
+    "traducciones":    ("Tere",    "bob",       "#4a2f1b", "#f9e0cf", ("gafas_redondas", "audifonos"),     "dossier"),
+    "auditor_someter": ("Octavio", "calvo",     "#9ca3af", "#c68642", ("gafas_cuadradas", "corbata"),      "dossier"),
     "formato":     ("Fabio",   "corto",     "#1c1c1c", "#fbd5b5", ("gafas_cuadradas",),                "calidad"),
     "coherencia":  ("Cora",    "rizado",    "#2b1d14", "#8d5524", (),                                  "calidad"),
     "vocabulario": ("Vicky",   "flequillo", "#b5651d", "#f9e0cf", ("gafas_redondas",),                 "calidad"),
