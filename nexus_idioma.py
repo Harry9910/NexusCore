@@ -27,11 +27,28 @@ SUFIJOS = {"EN": "en", "ENG": "en", "ES": "es", "ESP": "es", "ZH": "zh", "CN": "
 # umbrales (se prueban en t/test_idioma.py)
 MIN_PALABRAS = 20            # palabras con las que se puede decidir un texto en escritura latina
 MIN_ACIERTOS = 8             # y de ellas, cuántas deben ser de uso común en algún idioma
+MIN_PALABRAS_UNANIME = 60    # una carta corta con muchos nombres propios (empresas, siglas) trae pocas palabras de uso común: si todas son de un mismo idioma, basta con…
+MIN_ACIERTOS_UNANIME = 4     # …esto (con tantas palabras y tan pocas pistas repartidas entre idiomas no es basura de OCR)
+UNANIME = 0.90
 MIN_LETRAS_OTRA_ESCRITURA = 30
 UMBRAL_ESPANOL = 0.70        # desde aquí el documento «está en español»
 UMBRAL_ESPANOL_SOLO = 0.50   # o desde aquí si ningún otro idioma llega a UMBRAL_OTRO_IDIOMA (un texto en español con algunas palabras sueltas de otro)
 UMBRAL_BILINGUE = 0.25       # con tanto español y otro idioma presente, el documento es bilingüe
 UMBRAL_OTRO_IDIOMA = 0.20
+UMBRAL_BILINGUE_PAGINAS = 0.30   # …o, por páginas: una página en español y otra en otro idioma (las del original suelen tener más texto y pesan más al contar palabras)
+UMBRAL_PAGINA_MIXTA = 0.25       # una página «trae» un idioma desde esta parte de su texto (una página con las dos columnas trae los dos)
+COBERTURA_PAGINAS_ES = 0.6       # con varias páginas, un documento es bilingüe si tiene al menos esta parte de páginas en español por cada página en otro idioma: un certificado con
+                                 # un párrafo en español delante de un documento en inglés (el de la cámara de comercio de China, por ejemplo) NO es bilingüe: el inglés sigue sin traducir
+VENTANA = 40                 # palabras de cada ventana con que se compara el español con el inglés (segunda opinión, ver `ventanas`)
+MIN_VENTANAS = 4             # ventanas con pistas que hacen falta para corregir el reparto de un documento…
+MIN_VENTANAS_PAGINA = 2      # …o el de una página
+VENTANAS_SEGURAS = 0.85      # con tantas ventanas de un solo idioma, el idioma está claro aunque las palabras exclusivas sean pocas
+MAX_OTROS_ES_EN = 0.20       # la corrección solo vale si los demás idiomas (portugués, francés, alemán…) casi no están: el español comparte muchas palabras con ellos…
+MIN_ACIERTOS_VENTANAS = 1      # palabras exclusivas que debe tener un idioma para que las ventanas le den peso sin ganar por mayoría de ventanas
+MIN_ACIERTOS_ES_BILINGUE = 4   # palabras españolas exclusivas que hacen falta para llamar bilingüe a un texto por sus palabras (con 1 o 2 sueltas, de un OCR sucio, no lo es)
+MIN_OTROS_ACIERTOS = 4       # …y «no están» se mira en palabras: una o dos sueltas de otro idioma, en un texto corto, no cuentan
+UMBRAL_DOMINANTE = 0.50      # para fiarse del idioma de un documento, el principal debe llegar a esto…
+UMBRAL_DOS_IDIOMAS = 0.80    # …o los dos principales juntos a esto (un documento bilingüe). Un escaneo mal leído (p. ej. chino con el OCR en español) reparte las palabras sueltas entre todos los idiomas.
 MAX_PAGINAS_MUESTRA = 60     # un catálogo de 400 páginas no se lee entero para saber su idioma
 
 _RAW = {
@@ -180,8 +197,79 @@ def proporciones(c: Conteo) -> Tuple[Dict[str, float], bool]:
         else:
             prop["?"] = prop.get("?", 0.0) + lat / total
     no_latino = total - lat
-    suficiente = (c.palabras >= MIN_PALABRAS and aciertos >= MIN_ACIERTOS) or no_latino >= MIN_LETRAS_OTRA_ESCRITURA
+    unanime = (c.palabras >= MIN_PALABRAS_UNANIME and aciertos >= MIN_ACIERTOS_UNANIME and max(c.aciertos.values()) / aciertos >= UNANIME)
+    suficiente = (c.palabras >= MIN_PALABRAS and (aciertos >= MIN_ACIERTOS or unanime)) or no_latino >= MIN_LETRAS_OTRA_ESCRITURA
     return prop, suficiente
+
+
+# Segunda opinión entre el español y el inglés. Las palabras exclusivas del español son pocas (casi todas las de uso general las comparten el portugués, el italiano o el francés),
+# y las del inglés muchas: una carta en español con un sello y dos normas en inglés, o una carta bilingüe, salía «en inglés». Entre esos dos idiomas se compara, por ventanas de
+# palabras, con las palabras de uso general de cada uno (las compartidas también): una ventana es del idioma del que tiene más, y la que no tiene pistas (una tabla) no cuenta.
+_VAC_ES = frozenset("de la el en y que los las del para con por una un se su al como es son este esta lo mas sus entre sobre sin ser fue han cuando donde tiene pueden debe segun".split())
+_VAC_EN = frozenset("the of and to in is for that with are this on be by as at or from which shall has have not an it its was were been their these those will can must may".split())
+
+
+def ventanas(texto: str) -> Tuple[int, int]:
+    """(ventanas en español, ventanas en inglés) del texto. Cada ventana son `VENTANA` palabras seguidas; es de un idioma si trae al menos 3 palabras de uso general suyas y
+    una vez y media las del otro."""
+    ws = [w for w in _RE_PALABRA.findall(_sin_tildes(texto).lower()) if w.isascii()]
+    es_v = en_v = 0
+    for i in range(0, len(ws), VENTANA):
+        v = ws[i:i + VENTANA]
+        if len(v) < VENTANA // 2:
+            break
+        s = sum(1 for w in v if w in _VAC_ES)
+        e = sum(1 for w in v if w in _VAC_EN)
+        if s >= 3 and s >= 1.5 * e:
+            es_v += 1
+        elif e >= 3 and e >= 1.5 * s:
+            en_v += 1
+    return es_v, en_v
+
+
+_LATINOS_OTROS = ("pt", "fr", "de", "it")
+
+
+def _corregir_es_en(prop: Dict[str, float], ok: bool, aciertos: Dict[str, int], es_v: int, en_v: int, minimo: int) -> Tuple[Dict[str, float], bool]:
+    """Si en el texto solo compiten el español y el inglés, el reparto entre los dos se toma de las ventanas (y con ellas, si son de un solo idioma, el idioma queda confiable
+    aunque las palabras exclusivas sean pocas). Si hay otros idiomas de verdad o pocas ventanas, no se toca. Una o dos palabras sueltas de otro idioma latino no cuentan:
+    el español comparte muchas con el portugués, el italiano y el francés."""
+    if es_v + en_v < minimo:
+        return prop, ok
+    otros = sum(v for k, v in aciertos.items() if k not in ("es", "en"))
+    if otros >= MIN_OTROS_ACIERTOS and otros >= MAX_OTROS_ES_EN * sum(aciertos.values()):
+        return prop, ok
+    nuevo = dict(prop)
+    masa = nuevo.get("es", 0.0) + nuevo.get("en", 0.0)
+    if otros < MIN_OTROS_ACIERTOS:
+        for k in _LATINOS_OTROS:
+            masa += nuevo.pop(k, 0.0)
+    if masa <= 0:
+        return prop, ok
+    parte_es = es_v / (es_v + en_v)
+    # las ventanas no inventan un idioma: si el que no gana por mayoría de ventanas (o empata) no tiene ni una palabra exclusiva suya, no se le da peso. Un OCR sucio de una tabla de
+    # códigos trae «y», «a», «es» sueltas que parecen español y daban un 33 % de español en un certificado en inglés.
+    if parte_es <= 0.5 and aciertos.get("es", 0) < MIN_ACIERTOS_VENTANAS:
+        parte_es = 0.0
+    elif parte_es >= 0.5 and aciertos.get("en", 0) < MIN_ACIERTOS_VENTANAS:
+        parte_es = 1.0
+    nuevo["es"], nuevo["en"] = parte_es * masa, (1 - parte_es) * masa
+    cand = {k: v for k, v in nuevo.items() if k != "?"}
+    principal = max(cand, key=cand.get)
+    return nuevo, bool(ok) or (principal in ("es", "en") and max(parte_es, 1 - parte_es) >= VENTANAS_SEGURAS)
+
+
+def _idioma_de_pagina(texto: str) -> Tuple[str, Dict[str, float], bool]:
+    """Como `idioma_de_texto`, con la segunda opinión entre el español y el inglés."""
+    c = contar(texto)
+    prop, ok = proporciones(c)
+    es_v, en_v = ventanas(texto)
+    prop, ok = _corregir_es_en(prop, ok, c.aciertos, es_v, en_v, MIN_VENTANAS_PAGINA)
+    cand = {k: v for k, v in prop.items() if k != "?"}
+    if not cand or not ok:
+        return "?", prop, False
+    k = max(cand, key=cand.get)
+    return (k, prop, cand[k] >= 0.5)
 
 
 def idioma_de_texto(texto: str) -> Tuple[str, Dict[str, float], bool]:
@@ -202,6 +290,9 @@ class Idioma:
     por_pagina: List[str] = field(default_factory=list)        # código por página ("" si la página no tiene texto suficiente)
     n_paginas: int = 0
     fuente: str = "sin_texto"                                  # texto · ocr · sin_texto
+    pag_es: int = -1                                           # páginas que traen español (con al menos UMBRAL_PAGINA_MIXTA de su texto); -1: no se contó
+    pag_otro: int = -1                                         # páginas que traen otro idioma (con al menos UMBRAL_PAGINA_MIXTA de su texto)
+    aciertos_es: int = -1                                      # palabras españolas exclusivas contadas en el texto leído; -1: no se contó (resultado guardado antes)
 
     @property
     def es(self) -> float:
@@ -218,8 +309,26 @@ class Idioma:
 
     @property
     def bilingue_es(self) -> bool:
-        """Trae español y otro idioma en proporciones parecidas (un original y su traducción, una carta bilingüe)."""
-        return self.confiable and not self.espanol and self.es >= UMBRAL_BILINGUE and self.otro_max >= UMBRAL_OTRO_IDIOMA
+        """Trae el español y el otro idioma en proporciones parecidas (un original y su traducción, una carta bilingüe). Una sola página con las dos lenguas se
+        cuenta por palabras. Con varias páginas se cuenta página por página: tiene que haber páginas con español para casi todas las páginas en otro idioma (al menos
+        COBERTURA_PAGINAS_ES por cada una); un párrafo en español en una página de tres, delante de un documento en inglés, no lo hace bilingüe: el resto sigue sin traducir."""
+        if not self.confiable or self.espanol:
+            return False
+        palabras = self.es >= UMBRAL_BILINGUE and self.otro_max >= UMBRAL_OTRO_IDIOMA
+        if palabras and 0 <= self.aciertos_es < MIN_ACIERTOS_ES_BILINGUE:               # un par de palabras sueltas «españolas» no hacen bilingüe un texto en otro idioma
+            palabras = False
+        con_texto = [c for c in self.por_pagina if c]
+        if self.pag_es >= 0 and self.pag_otro >= 0:                 # con las páginas contadas
+            if len(con_texto) >= 2:
+                return self.pag_es >= 1 and self.pag_otro >= 1 and self.pag_es >= COBERTURA_PAGINAS_ES * self.pag_otro
+            return palabras
+        if palabras:                                                # un resultado guardado antes de contar las páginas: como antes
+            return True
+        if len(con_texto) >= 2:
+            en_es = sum(1 for c in con_texto if c == "es") / len(con_texto)
+            en_otro = sum(1 for c in con_texto if c != "es") / len(con_texto)
+            return en_es >= UMBRAL_BILINGUE_PAGINAS and en_otro >= UMBRAL_BILINGUE_PAGINAS
+        return False
 
     @property
     def necesita_traduccion(self) -> Optional[bool]:
@@ -237,7 +346,10 @@ class Idioma:
         if not self.confiable:
             return "Sin determinar"
         if self.bilingue_es:
-            return "Bilingüe: " + " + ".join(NOMBRES.get(k, k) for k in self.idiomas[:2])
+            ids = self.idiomas[:2]
+            if "es" not in ids:
+                ids = ids[:1] + ["es"]
+            return "Bilingüe: " + " + ".join(NOMBRES.get(k, k) for k in ids)
         return NOMBRES.get(self.principal, self.principal)
 
     def paginas_de(self, codigo: str) -> List[int]:
@@ -256,26 +368,40 @@ def idioma_de_paginas(paginas: List[str], es_ocr: Optional[List[bool]] = None) -
     n = len(paginas)
     res = Idioma(n_paginas=n, por_pagina=[""] * n)
     total = Conteo()
+    total_es = total_en = 0
     hay_texto = hay_ocr = False
+    con_texto = pag_es = pag_otro = 0
     for i in _muestra(n):
         t = paginas[i] or ""
         if not t.strip():
             continue
+        con_texto += 1
         c = contar(t)
         total.sumar(c)
-        cod, _, conf = idioma_de_texto(t)
+        es_v, en_v = ventanas(t)
+        total_es += es_v
+        total_en += en_v
+        cod, props_pag, conf = _idioma_de_pagina(t)
         res.por_pagina[i] = cod if (conf and cod != "?") else ""
+        if conf and cod != "?":
+            pag_es += props_pag.get("es", 0.0) >= UMBRAL_PAGINA_MIXTA
+            pag_otro += max((v for k, v in props_pag.items() if k not in ("es", "?")), default=0.0) >= UMBRAL_PAGINA_MIXTA
         hay_texto = True
         if es_ocr and i < len(es_ocr) and es_ocr[i]:
             hay_ocr = True
     if n > MAX_PAGINAS_MUESTRA:                      # las páginas que no se leyeron toman el idioma de la muestra
         res.por_pagina = [c if c else "" for c in res.por_pagina]
     prop, ok = proporciones(total)
+    minimo = MIN_VENTANAS_PAGINA if con_texto == 1 else MIN_VENTANAS      # un documento de una sola página con texto (así se lee cada página del auditor) vale con las ventanas de una página
+    prop, ok = _corregir_es_en(prop, ok, total.aciertos, total_es, total_en, minimo)
     res.proporciones = {k: round(v, 4) for k, v in prop.items()}
+    res.pag_es, res.pag_otro = int(pag_es), int(pag_otro)
+    res.aciertos_es = int(total.aciertos.get("es", 0))
     cand = {k: v for k, v in prop.items() if k != "?"}
     if hay_texto and cand:
         res.principal = max(cand, key=cand.get)
-        res.confiable = bool(ok)
+        dos = sum(sorted(cand.values(), reverse=True)[:2])
+        res.confiable = bool(ok) and (cand[res.principal] >= UMBRAL_DOMINANTE or dos >= UMBRAL_DOS_IDIOMAS)
     res.fuente = "sin_texto" if not hay_texto else ("ocr" if hay_ocr else "texto")
     return res
 

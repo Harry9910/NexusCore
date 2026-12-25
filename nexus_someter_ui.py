@@ -137,7 +137,9 @@ def _firma_estado(S: dict, extra: str = "") -> str:
 def _veredictos(S: dict) -> Dict[str, str]:
     """Lo que dijeron los agentes de documento de la Mesa de trámite sobre estos mismos archivos (se reconocen por su contenido). Si hay varios, el peor."""
     ss = st.session_state
-    ids = set(S["an"])
+    por_contenido: Dict[str, List[str]] = {}                              # el mismo archivo puesto en dos ítems tiene dos identificadores, pero un solo contenido
+    for i in S["an"]:
+        por_contenido.setdefault(ns.id_base(i), []).append(i)
     res: Dict[str, str] = {}
     for k in list(ss.keys()):
         if not (isinstance(k, str) and k.startswith("mesa_")):
@@ -146,10 +148,11 @@ def _veredictos(S: dict) -> Dict[str, str]:
         if not isinstance(v, dict):
             continue
         for h, reg in v.items():
-            if h in ids and isinstance(reg, dict) and reg.get("veredicto"):
+            if h in por_contenido and isinstance(reg, dict) and reg.get("veredicto"):
                 ver = str(reg["veredicto"]).upper()
-                if PESO_VEREDICTO.get(ver, 0) > PESO_VEREDICTO.get(res.get(h, ""), 0):
-                    res[h] = ver
+                for i in por_contenido[h]:
+                    if PESO_VEREDICTO.get(ver, 0) > PESO_VEREDICTO.get(res.get(i, ""), 0):
+                        res[i] = ver
     return res
 
 
@@ -291,17 +294,11 @@ def _incorporar(S: dict, plan: "nt.Plan", subidos, como: str) -> List[str]:
         otros = [n for n, _ in excels if not del_formulario or n != del_formulario[0][0]]
         if otros:
             avisos.append("Dejé fuera estos Excel (no parecen el formulario): " + ", ".join(f"«{n}»" for n in otros) + ". Si alguno es el formulario, súbelo en «📄 Formulario único».")
-    nuevos: List[Tuple[str, bytes]] = []
-    vistos = set()
-    for nombre, datos in entradas:
-        if _extension(nombre) in ns.EXT_EXCEL:
-            continue
-        id_ = ns.hash_corto(datos)
-        if id_ in S["archivos"] or id_ in vistos:
-            avisos.append(f"«{nombre}» ya estaba (es el mismo archivo): no lo repetí.")
-            continue
-        vistos.add(id_)
-        nuevos.append((nombre, datos))
+    nuevos, avisos_repetidos = ns.separar_repetidos([(n, d) for n, d in entradas if _extension(n) not in ns.EXT_EXCEL],
+                                                    [(S["an"][i].nombre, S["archivos"][i]) for i in S["an"] if i in S["archivos"]])
+    avisos.extend(avisos_repetidos)
+    nuevos, avisos_pdf = ns.normalizar_pdfs(nuevos)
+    avisos.extend(avisos_pdf)
     if nuevos:
         barra = st.progress(0.0, text="Leyendo los documentos…")
 
@@ -309,7 +306,7 @@ def _incorporar(S: dict, plan: "nt.Plan", subidos, como: str) -> List[str]:
             barra.progress(min(k / max(n, 1), 1.0) * 0.9, text=f"Leyendo {k} de {n}: {nombre}")
 
         with st.spinner("Leyendo los documentos (los escaneados se pasan por OCR para saber qué dicen)…"):
-            analisis = ns.analizar_archivos(nuevos, usar_ocr=True, progreso=avance)
+            analisis = ns.analizar_archivos(nuevos, usar_ocr=True, progreso=avance, ids_usados=set(S["an"]))
         barra.empty()
         for (nombre, datos), an in zip(nuevos, analisis):
             if an.error:
@@ -325,7 +322,9 @@ def _incorporar(S: dict, plan: "nt.Plan", subidos, como: str) -> List[str]:
             S["archivos"][an.id] = datos
             S["an"][an.id] = an
             S["asigs"].append(a)
-            if a.clave and a.confianza == "baja":
+            if a.conflicto:
+                avisos.append(f"«{nombre}»: {a.conflicto}")
+            elif a.clave and a.confianza == "baja":
                 avisos.append(f"«{nombre}»: no estoy seguro de a qué ítem va (lo puse en «{a.clave}»): revísalo.")
             elif not a.clave:
                 avisos.append(f"«{nombre}»: no pude saber a qué ítem pertenece. Asígnalo en «✏️ Corregir un documento».")

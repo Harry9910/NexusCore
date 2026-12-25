@@ -136,6 +136,7 @@ class Leido:
     separadora: bool = False
     folios: List[Optional[int]] = field(default_factory=list)
     idiomas: List[Tuple[str, bool]] = field(default_factory=list)   # por página: (código, ¿trae también español?)
+    inicios_doc: Optional[List[int]] = None                         # páginas (desde 1) donde empieza cada documento, según los marcadores del PDF; None si no tiene marcadores
 
     @property
     def mb(self) -> float:
@@ -155,6 +156,19 @@ def _clasificar_nombres(archivos: Dict[str, bytes]) -> List[Leido]:
 def _es_separadora(texto: str) -> bool:
     t = _norm(texto)
     return "folios de este anexo" in t and "a continuacion" in t
+
+
+_RE_SELLO = re.compile(r"^[^\d\n]{0,14}?(\d{1,6})\s*$")
+
+
+def _folio_de(texto: str, ultimo: Optional[str]) -> Optional[int]:
+    """El número del sello de folio de una página. El sello es lo último que se dibuja en la página, así que se lee solo ese trozo de texto: no el final de todo el texto,
+    porque si el documento ya traía su propia numeración (de una armada anterior) o un «Página 1 de 6», sus números se pegan con el del sello («34» y «36» dan 3436)."""
+    if ultimo is not None:
+        m = _RE_SELLO.match(ultimo.strip())
+        return int(m.group(1)) if m else None
+    m = re.search(r"(\d{1,6})\s*$", texto.strip())                       # una versión de pypdf sin `visitor_text`: se lee el final del texto
+    return int(m.group(1)) if m else None
 
 
 def _estudiar_pdf(x: Leido) -> None:
@@ -178,6 +192,11 @@ def _estudiar_pdf(x: Leido) -> None:
     if not paginas:
         x.error = "El PDF no tiene páginas."
         return
+    try:                                                                 # un marcador de primer nivel por documento (así arma los ítems NexusCore)
+        marcas = [r.get_destination_page_number(m) + 1 for m in r.outline if not isinstance(m, list)]
+        x.inicios_doc = sorted(set(marcas)) if marcas else None
+    except Exception:                                                    # noqa: BLE001
+        x.inicios_doc = None
     try:
         raiz = r.trailer["/Root"]
         if raiz.get("/OpenAction") is not None:
@@ -193,11 +212,22 @@ def _estudiar_pdf(x: Leido) -> None:
             x.activo.append("archivos incrustados")
     except Exception:                                                    # noqa: BLE001
         pass
+    ultimos: List[Optional[str]] = []                                    # el último trozo de texto que dibuja cada página: ahí queda el sello del folio
     for i, p in enumerate(paginas):
+        trozos: List[str] = []
+
+        def _ver(texto, cm, tm, fuente, tam, _t=trozos):               # noqa: ANN001
+            if texto and texto.strip():
+                _t.append(texto)
         try:
-            t = p.extract_text() or ""
+            try:
+                t = p.extract_text(visitor_text=_ver) or ""
+            except TypeError:                                            # una versión de pypdf sin `visitor_text`
+                trozos = []
+                t = p.extract_text() or ""
         except Exception:                                                # noqa: BLE001
             t = ""
+        ultimos.append(trozos[-1] if trozos else None)
         x.crudo.append(t)
         tiene_imagen = False
         try:
@@ -222,9 +252,8 @@ def _estudiar_pdf(x: Leido) -> None:
         if not t.strip() and not tiene_imagen and largo < 200:
             x.en_blanco.append(i + 1)
     x.separadora = _es_separadora(x.crudo[0]) if x.crudo else False
-    for t in x.crudo:
-        m = re.search(r"(\d{1,6})\s*$", t.strip())
-        x.folios.append(int(m.group(1)) if m else None)
+    for t, ult in zip(x.crudo, ultimos):
+        x.folios.append(_folio_de(t, ult))
 
 
 # =============================================================================================
@@ -397,16 +426,43 @@ def _texto_paginas(x: Leido, ini: int, fin: int) -> List[str]:
     return [((info.paginas[i - 1] if info and i - 1 < len(info.paginas) else x.crudo[i - 1]) or "") for i in range(ini, fin + 1)]
 
 
-def _pares(bloques: List[dict]) -> Tuple[List[Tuple[dict, dict]], List[dict]]:
-    """Cada bloque en otro idioma con el bloque en español que lo sigue. Devuelve (pares, bloques en otro idioma sin traducción)."""
+MAX_PAG_CONSTANCIA = 4          # páginas de una traducción oficial en las que se buscan firmas y sellos para leerlos con OCR (las primeras y las últimas)
+
+
+def _texto_de_imagenes(x: Leido, ini: int, fin: int) -> Dict[int, str]:
+    """Lo que dicen las imágenes chicas (firma, sello) de las páginas `ini`…`fin` del PDF `x`, leídas con OCR: el traductor oficial suele firmar con una imagen (su firma con el nombre,
+    «Traductor e Intérprete Oficial» y el número de su certificado) puesta encima de una hoja de texto, y esa imagen no está en el texto del PDF. {página: texto}; vacío si no hay OCR o no hay imágenes."""
+    info = x.info
+    paginas = [i for i in range(ini, fin + 1) if not (info is not None and info.es_ocr(i))]               # las hojas escaneadas ya se leyeron con OCR
+    if len(paginas) > MAX_PAG_CONSTANCIA:
+        k = MAX_PAG_CONSTANCIA // 2
+        paginas = paginas[:MAX_PAG_CONSTANCIA - k] + paginas[-k:]
+    if not paginas:
+        return {}
+    try:
+        import nexus_ocr
+        return nexus_ocr.leer_sellos(x.datos, paginas)
+    except Exception:                                                                                    # noqa: BLE001 — sin OCR se queda con el texto del PDF
+        return {}
+
+
+def _pares(bloques: List[dict], inicios: Optional[List[int]] = None) -> Tuple[List[Tuple[dict, dict]], List[dict]]:
+    """Cada bloque en otro idioma con el bloque en español que lo sigue. Devuelve (pares, bloques en otro idioma sin traducción).
+    Un bloque en otro idioma que viene DESPUÉS de uno en español, sin que ahí empiece otro documento (marcadores del PDF, `inicios`), es el mismo documento escrito en los dos idiomas
+    (una carta bilingüe con el español primero): cuenta como par. Sin marcadores no se puede saber: el bloque queda sin traducción, marcado con `tras_espanol` para pedir que se mire."""
     pares, sin = [], []
     for k, b in enumerate(bloques):
         if b["tipo"] != "ext":
             continue
         sig = bloques[k + 1] if k + 1 < len(bloques) else None
+        ant = bloques[k - 1] if k > 0 else None
         if sig is not None and sig["tipo"] == "es":
             pares.append((b, sig))
+        elif ant is not None and ant["tipo"] == "es" and ant["fin"] + 1 == b["ini"] and inicios is not None and b["ini"] not in inicios:
+            pares.append((b, ant))
         else:
+            if ant is not None and ant["tipo"] == "es" and ant["fin"] + 1 == b["ini"] and inicios is None:
+                b["tras_espanol"] = True
             sin.append(b)
     return pares, sin
 
@@ -539,19 +595,20 @@ def auditar(plan: "nt.Plan", archivos: Dict[str, bytes], contexto: Optional[dict
     if exencion:
         x6 = por_item.get(ITEM_ERL)
         if x6 is not None and not x6.error:
-            txt = [_norm(t) for t in _texto_paginas(x6, 1, x6.n_paginas)]
-            def donde(pat):
-                return next((i for i, t in enumerate(txt) if re.search(pat, t)), None)
-            pos = {"carta del contador": donde(r"contador"), "cédula": donde(r"cedula|identificacion personal"), "tarjeta profesional": donde(r"tarjeta profesional|junta central de contadores")}
-            camara = donde(r"camara de comercio|existencia y representacion")
+            desde = 2 if x6.separadora else 1                                  # la hoja separadora nombra el anexo («Existencia y representación legal»): no es la cámara
+            txt = [_norm(t) for t in _texto_paginas(x6, desde, x6.n_paginas)]
+            def donde(pat, hasta=None):
+                return next((i for i, t in enumerate(txt[:hasta]) if re.search(pat, t)), None)
+            # la cámara empieza donde está su encabezado propio; una carta que solo la nombra («inscrita en la Cámara de Comercio…») no cuenta
+            camara = donde(r"certificado de (existencia y representacion|matricula mercantil)|codigo (de )?verificacion|sede virtual")
+            patrones = {"carta del contador": r"contador", "cédula": r"cedula|identificacion personal", "tarjeta profesional": r"tarjeta profesional|junta central de contadores"}
+            pos = {k: donde(v, camara) for k, v in patrones.items()}          # los tres documentos se buscan ANTES de la cámara (si se la encuentra)
             faltan = [k for k, v in pos.items() if v is None]
             if faltan:
-                h("B", "B6", REV, "Exención de tarifa: no encontré todos los documentos en el ítem 6", "Faltan (según el texto): " + ", ".join(faltan) +
+                h("B", "B6", REV, "Exención de tarifa: no encontré todos los documentos en el ítem 6" + (", antes de la cámara" if camara is not None else ""),
+                  "Faltan (según el texto" + (", antes de la cámara" if camara is not None else "") + "): " + ", ".join(faltan) +
                   ". Con la exención van tres documentos: carta del contador, cédula y tarjeta profesional, y después la cámara de comercio.", item=ITEM_ERL, archivo=x6.nombre,
-                  como="Revísalo; si son imágenes sin texto, confirma a ojo.")
-            elif camara is not None and camara < max(v for v in pos.values() if v is not None):
-                h("B", "B6", REV, "Exención de tarifa: la cámara va después", "En el PDF del ítem 6 la cámara de comercio aparece antes de los documentos de la exención.", item=ITEM_ERL,
-                  archivo=x6.nombre, como="Pon primero la carta del contador, la cédula y la tarjeta profesional, y luego la cámara.")
+                  como="Revísalo: si son imágenes sin texto, confirma a ojo; si están después de la cámara, ponlos antes.")
             else:
                 h("B", "B6", OK, "Exención de tarifa", "Están la carta del contador, la cédula y la tarjeta profesional, antes de la cámara de comercio.", item=ITEM_ERL, archivo=x6.nombre)
 
@@ -624,7 +681,7 @@ def auditar(plan: "nt.Plan", archivos: Dict[str, bytes], contexto: Optional[dict
         if x.error or n == 0 or n == 1:
             continue
         bl = _bloques(x)
-        pares, sin = _pares(bl)
+        pares, sin = _pares(bl, x.inicios_doc)
         sin_idioma = sum(b["desconocidas"] for b in bl)
         it = items_plan.get(n)
         exento = it is not None and it.clave in ns.NO_SE_TRADUCEN
@@ -636,6 +693,10 @@ def auditar(plan: "nt.Plan", archivos: Dict[str, bytes], contexto: Optional[dict
             elif n in sin_traducir_items:
                 h("D", "D1", REV, f"Ítem {n}: sin traducción por decisión tuya", f"«{x.nombre}», {_paginas_txt(b['ini'], b['fin'])} ({idiomas}). Lo dejaste sin traducir a propósito.", item=n, archivo=x.nombre,
                   como="Confirma que el INVIMA lo acepta sin traducción.")
+            elif b.get("tras_espanol"):
+                h("D", "D1", REV, f"Ítem {n}: ¿documento bilingüe o falta la traducción?", f"«{x.nombre}»: {_estan_en(b['ini'], b['fin'], idiomas)}, después de páginas en español, y no las sigue "
+                  "ninguna traducción. Si es el mismo documento escrito en los dos idiomas (una carta bilingüe), está bien.", item=n, archivo=x.nombre,
+                  como="Mira esas páginas: si el español es la traducción de ese mismo texto, no falta nada; si no, sube la traducción y rearma el ítem.")
             elif b["cola_desconocida"] > 0:
                 c0 = b["fin"] - b["cola_desconocida"] + 1
                 h("D", "D1", REV, f"Ítem {n}: no pude comprobar la traducción", f"«{x.nombre}»: {_estan_en(b['ini'], c0 - 1, idiomas) if c0 - 1 >= b['ini'] else 'el documento está en ' + idiomas}, y {_paginas_txt(c0, b['fin'])} "
@@ -643,6 +704,7 @@ def auditar(plan: "nt.Plan", archivos: Dict[str, bytes], contexto: Optional[dict
             else:
                 h("D", "D1", MAL, f"Ítem {n}: falta la traducción al español", f"«{x.nombre}»: {_estan_en(b['ini'], b['fin'], idiomas)} y no la sigue ninguna traducción al español.",
                   item=n, archivo=x.nombre, como="Sube la traducción y rearma el ítem (cada documento va seguido de su traducción).")
+        pendientes = []                                                            # (parte, original, traducción, resultado): se escriben después de mirarlas todas
         for k, (e, t) in enumerate(pares):
             ne, nt_ = e["fin"] - e["ini"] + 1, t["fin"] - t["ini"] + 1
             if abs(ne - nt_) > ntr.TOLERANCIA_PAGINAS and n not in (ITEM_CVL,):
@@ -654,33 +716,53 @@ def auditar(plan: "nt.Plan", archivos: Dict[str, bytes], contexto: Optional[dict
                 exigente = n == ITEM_CVL
                 orig_txt, trad_txt = _texto_paginas(x, e["ini"], e["fin"]), _texto_paginas(x, t["ini"], t["fin"])
                 orc = x.info.es_ocr if x.info else (lambda i: False)
-                res = ntr.revisar_traduccion(trad_txt, orig_txt, original_ocr=any(orc(i) for i in range(e["ini"], e["fin"] + 1)),
-                                             traduccion_ocr=any(orc(i) for i in range(t["ini"], t["fin"] + 1)),
-                                             idiomas_original=sorted(c for c in e["codigos"] if c), firma_confirmada=firma_confirmada if exigente else False,
-                                             exigente=exigente)
-                etiqueta = NOMBRE_DOC.get(n, f"ítem {n}")
-                nombre_trad = etiqueta + (f" {k + 1}" if len(pares) > 1 else "")
-                if n in (ITEM_CVL, ITEM_PODER, ITEM_ERL):
-                    aud.traducciones.append({"archivo": x.nombre, "item": n, "nombre": nombre_trad, "resultado": res, "paginas": {"original": (e["ini"], e["fin"]), "traduccion": (t["ini"], t["fin"])},
-                                             "pagina_constancia": (t["ini"] + res.pagina_constancia - 1) if res.pagina_constancia else None,
-                                             "paginas_a_mirar": [t["ini"] + p - 1 for p in res.paginas_a_mirar]})
-                for c in res.criterios:
-                    if c.n not in MOSTRAR_CRITERIOS[n] or c.estado == ntr.NA:
-                        continue
-                    est = {ntr.OK: OK, ntr.MAL: MAL, ntr.REV: REV}.get(c.estado, NOTA)
-                    oficial = n in (ITEM_CVL, ITEM_PODER, ITEM_ERL)
-                    titulo = (f"Traducción oficial del {nombre_trad}: " if oficial else f"Traducción de «{nombre_trad}»: ") + c.nombre[0].lower() + c.nombre[1:]
-                    como = ""
-                    if c.n == 2 and est == MAL:
-                        como = "La traducción del CVL debe hacerla un traductor oficial y llevar su constancia (nombre, firma, sello y número de resolución o de certificado de idoneidad)."
-                    elif c.n == 2 and est == REV and oficial:
-                        como = "Si este documento viene del exterior, el INVIMA pide traducción oficial (Concepto 174 de 2023): verifica que la constancia del traductor esté."
-                    elif c.n == 4 and est == REV:
-                        como = "Mira la hoja de la constancia (se muestra abajo) y confirma que lleva la firma y el sello del traductor oficial."
-                    elif c.n == 3 and est == REV:
-                        como = "Verifica en el sello el número de resolución o de certificado de idoneidad."
-                    h("D", f"D3.{c.n}" if n == ITEM_CVL else f"D4.{n}.{c.n}", est, titulo, c.detalle, item=n, archivo=x.nombre, como=como,
-                      clave="firma_cvl" if (n == ITEM_CVL and c.n == 4) else "")
+                orig_ocr = any(orc(i) for i in range(e["ini"], e["fin"] + 1))
+                revisar = lambda textos, con_ocr: ntr.revisar_traduccion(textos, orig_txt, original_ocr=orig_ocr, traduccion_ocr=con_ocr,       # noqa: E731
+                                                                         idiomas_original=sorted(c for c in e["codigos"] if c),
+                                                                         firma_confirmada=firma_confirmada if exigente else False, exigente=exigente)
+                res = revisar(trad_txt, any(orc(i) for i in range(t["ini"], t["fin"] + 1)))
+                if usar_ocr and n in (ITEM_CVL, ITEM_PODER, ITEM_ERL) and not (res.designacion.pagina and res.numero.pagina):
+                    # el texto del PDF no trae la constancia (o no su número): el traductor suele firmar con una imagen (nombre, «Traductor e Intérprete Oficial», n.º de certificado)
+                    # puesta sobre una hoja que sí tiene texto; se lee esa imagen con OCR antes de decir que falta
+                    extra = _texto_de_imagenes(x, t["ini"], t["fin"])
+                    if extra:
+                        trad_txt = [(txt + "\n" + extra[t["ini"] + k]) if (t["ini"] + k) in extra else txt for k, txt in enumerate(trad_txt)]
+                        res = revisar(trad_txt, True)
+                pendientes.append((k, e, t, res))
+        # Un CVL no siempre es una sola parte: también van una carta anexa («Declaración del nombre»), la lista de productos o la apostilla. Si alguna parte ya trae la constancia
+        # del traductor oficial, a las demás se les pide mirarlo pero no se les da por «no cumple»; si ninguna la trae, sigue siendo «no cumple».
+        def _constancia_ok(r):
+            return any(c.n == 2 and c.estado == ntr.OK for c in r.criterios)
+
+        for (k, e, t, res) in pendientes:
+            etiqueta = NOMBRE_DOC.get(n, f"ítem {n}")
+            nombre_trad = etiqueta + (f" {k + 1}" if len(pares) > 1 else "")
+            if n in (ITEM_CVL, ITEM_PODER, ITEM_ERL):
+                aud.traducciones.append({"archivo": x.nombre, "item": n, "nombre": nombre_trad, "resultado": res, "paginas": {"original": (e["ini"], e["fin"]), "traduccion": (t["ini"], t["fin"])},
+                                         "pagina_constancia": (t["ini"] + res.pagina_constancia - 1) if res.pagina_constancia else None,
+                                         "paginas_a_mirar": [t["ini"] + p - 1 for p in res.paginas_a_mirar]})
+            for c in res.criterios:
+                if c.n not in MOSTRAR_CRITERIOS[n] or c.estado == ntr.NA:
+                    continue
+                est = {ntr.OK: OK, ntr.MAL: MAL, ntr.REV: REV}.get(c.estado, NOTA)
+                detalle = c.detalle
+                if n == ITEM_CVL and c.n == 2 and est == MAL and any(_constancia_ok(r2) for (k2, _, _, r2) in pendientes if k2 != k):
+                    est = REV
+                    detalle += (f" (Páginas {e['ini']}–{t['fin']}.) Otra parte del CVL sí trae la constancia del traductor oficial: si estas páginas son una carta anexa, la lista de productos o la apostilla, "
+                                "está bien; si son otro CVL, necesita la suya.")
+                oficial = n in (ITEM_CVL, ITEM_PODER, ITEM_ERL)
+                titulo = (f"Traducción oficial del {nombre_trad}: " if oficial else f"Traducción de «{nombre_trad}»: ") + c.nombre[0].lower() + c.nombre[1:]
+                como = ""
+                if c.n == 2 and est == MAL:
+                    como = "La traducción del CVL debe hacerla un traductor oficial y llevar su constancia (nombre, firma, sello y número de resolución o de certificado de idoneidad)."
+                elif c.n == 2 and est == REV and oficial:
+                    como = "Si este documento viene del exterior, el INVIMA pide traducción oficial (Concepto 174 de 2023): verifica que la constancia del traductor esté."
+                elif c.n == 4 and est == REV:
+                    como = "Mira la hoja de la constancia (se muestra abajo) y confirma que lleva la firma y el sello del traductor oficial."
+                elif c.n == 3 and est == REV:
+                    como = "Verifica en el sello el número de resolución o de certificado de idoneidad."
+                h("D", f"D3.{c.n}" if n == ITEM_CVL else f"D4.{n}.{c.n}", est, titulo, detalle, item=n, archivo=x.nombre, como=como,
+                  clave="firma_cvl" if (n == ITEM_CVL and c.n == 4) else "")
         total_paginas = x.n_paginas - (1 if x.separadora else 0)
         if not exento and total_paginas > 0 and sin_idioma >= max(1, total_paginas // 2):
             h("D", "D5", REV, f"Ítem {n}: no pude saber el idioma de {sin_idioma} página(s)", f"«{x.nombre}»: {sin_idioma} de {total_paginas} páginas no tienen texto legible (¿escaneos o imágenes?): no pude comprobar si están en español o si llevan traducción.",

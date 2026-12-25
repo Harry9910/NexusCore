@@ -548,6 +548,11 @@ def extracto_ia(pdf_bytes: bytes, info: InfoPDF, patron: str, primeras: int = 5,
         w = PdfWriter()
         for i in paginas:
             w.add_page(lector.pages[i - 1])
+        try:
+            from nexus_dossier import compactar_pdf                  # sin esto las páginas copiadas repiten fuentes e imágenes y el archivo pasa el límite con menos páginas
+            compactar_pdf(w)
+        except Exception:                                  # noqa: BLE001
+            pass
         b = io.BytesIO()
         w.write(b)
         return b.getvalue()

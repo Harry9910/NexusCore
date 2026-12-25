@@ -298,6 +298,84 @@ def ocr_paginas(pdf_bytes: bytes, paginas: List[int], ocr_png: Optional[Callable
     return r
 
 
+LADO_MIN_SELLO, LADO_MAX_SELLO = 40, 1600      # una firma o un sello mide de unas decenas a pocas centenas de píxeles; más grande es una foto o un escaneo de página
+MAX_IMAGENES_SELLO = 8                          # imágenes chicas distintas que se leen en total por PDF
+
+
+def imagenes_chicas(pdf_bytes: bytes, paginas: List[int]) -> List[Tuple[int, bytes]]:
+    """Las imágenes chicas —firmas, sellos, logos— de esas páginas del PDF, como PNG en grises sobre fondo blanco: [(página donde se vio por primera vez, png)].
+    Una misma imagen (la firma del traductor se repite en todas las hojas) sale una sola vez. Nunca lanza excepciones."""
+    salida: List[Tuple[int, bytes]] = []
+    vistas = set()
+    try:
+        from pypdf import PdfReader
+        from PIL import Image
+        lector = PdfReader(io.BytesIO(pdf_bytes))
+    except Exception:                                                       # noqa: BLE001
+        return salida
+    for n in paginas:
+        if len(salida) >= MAX_IMAGENES_SELLO or not (1 <= n <= len(lector.pages)):
+            continue
+        try:
+            imgs = list(lector.pages[n - 1].images)
+        except Exception:                                                   # noqa: BLE001 — filtros raros (JBIG2…): esa página queda sin leer
+            continue
+        for im in imgs:
+            if len(salida) >= MAX_IMAGENES_SELLO:
+                break
+            try:
+                clave = hash(bytes(im.data))
+                if clave in vistas:
+                    continue
+                vistas.add(clave)
+                pil = im.image
+                if min(pil.size) < LADO_MIN_SELLO or max(pil.size) > LADO_MAX_SELLO:
+                    continue
+                if pil.mode in ("RGBA", "LA", "P"):
+                    pil = pil.convert("RGBA")
+                    fondo = Image.new("RGBA", pil.size, (255, 255, 255, 255))
+                    fondo.alpha_composite(pil)
+                    pil = fondo
+                buf = io.BytesIO()
+                pil.convert("L").save(buf, format="PNG")
+                salida.append((n, buf.getvalue()))
+            except Exception:                                               # noqa: BLE001 — una imagen que no se puede abrir no tumba a las demás
+                continue
+    return salida
+
+
+def ocr_sello(png: bytes, ruta: str, idiomas: str) -> str:
+    """Texto de una imagen chica (firma, sello). Las letras de un sello miden pocos píxeles: se agranda 2 y 3 veces y se lee como un solo bloque (modo 6); junta lo que lee cada tamaño."""
+    from PIL import Image
+    base = Image.open(io.BytesIO(png))
+    textos = []
+    for escala in (2, 3):
+        img = base.resize((base.width * escala, base.height * escala), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        try:
+            textos.append(_tesseract(buf.getvalue(), ruta, idiomas, psm=6, dpi=DPI).texto)
+        except Exception:                                                   # noqa: BLE001
+            continue
+    return "\n".join(t for t in textos if t.strip())
+
+
+def leer_sellos(pdf_bytes: bytes, paginas: List[int]) -> Dict[int, str]:
+    """Lo que dicen las imágenes chicas (firmas, sellos) de esas páginas: {página: texto}. Vacío si no hay OCR o no hay imágenes chicas."""
+    ruta, idiomas, _motivo = motor()
+    if not ruta:
+        return {}
+    res: Dict[int, str] = {}
+    for n, png in imagenes_chicas(pdf_bytes, paginas):
+        try:
+            t = ocr_sello(png, ruta, idiomas)
+        except Exception:                                                   # noqa: BLE001
+            continue
+        if t.strip():
+            res[n] = (res[n] + "\n" + t) if n in res else t
+    return res
+
+
 def lanzar(pdf_bytes: bytes, paginas: List[int], maximo: int = MAX_PAGINAS) -> concurrent.futures.Future:
     """Pone a correr el OCR en segundo plano (mientras la IA lee) y devuelve algo con `.result()`.
     `maximo` mayor que MAX_PAGINAS (para un documento que hay que leer entero, como el CVL con su traducción) amplía también el tiempo disponible."""

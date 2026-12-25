@@ -21,13 +21,15 @@ Cada convención se puede cambiar con los parámetros de `armar_dossier` (posici
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import re
+import threading
 import unicodedata
 from typing import Dict, List, Optional
 
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import ArrayObject, NameObject
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NameObject, NullObject
 
 # ----------------------------------------------------------------------------------------
 # Medidas de texto (Helvetica estándar; no se incrustan fuentes)
@@ -297,6 +299,230 @@ def _agregar(escritor: PdfWriter, pagina):
     return r if r is not None else escritor.pages[-1]
 
 
+def _comprimir_pagina(pagina) -> None:
+    """`merge_page` deja el contenido de la página sin comprimir: en un PDF escaneado o de dibujos pasa de 2 MB a 13 MB. Se vuelve a comprimir."""
+    try:
+        pagina.compress_content_streams()
+    except Exception:                                                    # noqa: BLE001 — una versión de pypdf sin esa función solo deja el PDF más grande
+        pass
+
+
+def _firma_valor(v, canon: Dict[int, int], escritor, nivel: int = 0) -> bytes:
+    """Una forma estable de escribir un valor de PDF para poder compararlo. Una referencia lleva el número del objeto que representa al apuntado (los repetidos ya reunidos cuentan como uno solo)."""
+    if nivel > 30:
+        raise ValueError("estructura demasiado anidada")
+    if isinstance(v, IndirectObject):
+        if v.pdf is escritor:
+            return b"R%d" % canon.get(v.idnum, v.idnum)
+        return b"X%d:%d" % (id(v.pdf), v.idnum)                          # una referencia a otro PDF (aún no copiada): nunca se confunde con una de este
+    if isinstance(v, DictionaryObject):
+        return b"<<" + b"".join(sorted(str(k).encode("utf-8", "replace") + b" " + _firma_valor(x, canon, escritor, nivel + 1) for k, x in v.items())) + b">>"
+    if isinstance(v, ArrayObject):
+        return b"[" + b" ".join(_firma_valor(x, canon, escritor, nivel + 1) for x in v) + b"]"
+    return type(v).__name__.encode() + b":" + repr(v).encode("utf-8", "replace")
+
+
+_FLUJOS_COMPARABLES = ("EncodedStreamObject", "DecodedStreamObject")
+
+
+def _firma_flujo(obj, canon: Dict[int, int], escritor) -> Optional[bytes]:
+    """Huella de un flujo (una imagen, una fuente incrustada, un perfil de color…): su diccionario y sus bytes tal como están guardados.
+    No se descomprime nada: hacerlo es lo que fallaba con las imágenes grandes (pypdf se niega a abrir las que pasan de 75 MB ya descomprimidas). None si no es un flujo comparable."""
+    if type(obj).__name__ not in _FLUJOS_COMPARABLES:
+        return None
+    datos = getattr(obj, "_data", None)
+    if not isinstance(datos, (bytes, bytearray)):
+        return None
+    h = hashlib.sha1()
+    for k, v in sorted(obj.items(), key=lambda kv: str(kv[0])):
+        if str(k) == "/Length":                                          # el largo se vuelve a calcular al escribir
+            continue
+        h.update(str(k).encode("utf-8", "replace") + b" " + _firma_valor(v, canon, escritor) + b"\n")
+    h.update(b"\0")
+    h.update(datos)
+    return h.digest()
+
+
+def _reapuntar(objetos: list, escritor, destino: Dict[int, IndirectObject]) -> None:
+    """En todos los objetos, cambia cada referencia que esté en `destino` por la que ahí se indica."""
+    vistos = set()
+    pila = [o for o in objetos if o is not None]
+    while pila:
+        o = pila.pop()
+        if id(o) in vistos:
+            continue
+        vistos.add(id(o))
+        if isinstance(o, DictionaryObject):
+            for k, v in list(o.items()):
+                if isinstance(v, IndirectObject):
+                    nuevo = destino.get(v.idnum) if v.pdf is escritor else None
+                    if nuevo is not None:
+                        o[k] = nuevo
+                elif isinstance(v, (DictionaryObject, ArrayObject)):
+                    pila.append(v)
+        elif isinstance(o, ArrayObject):
+            for j, v in enumerate(list(o)):
+                if isinstance(v, IndirectObject):
+                    nuevo = destino.get(v.idnum) if v.pdf is escritor else None
+                    if nuevo is not None:
+                        o[j] = nuevo
+                elif isinstance(v, (DictionaryObject, ArrayObject)):
+                    pila.append(v)
+
+
+def _juntar_flujos(escritor, objetos: list) -> int:
+    """Reúne los flujos idénticos (la misma imagen o la misma fuente que trae cada documento, o que se copió una vez por página): deja uno y hace que todas las referencias apunten a ese.
+    Aquí no se borra nada: si algo falla a la mitad, los repetidos siguen existiendo y el PDF queda completo; lo que ya nadie usa lo quita `_quitar_sin_uso`."""
+    canon: Dict[int, int] = {}                                           # número del repetido -> número del que lo representa
+    vistos: Dict[bytes, int] = {}
+    for i in range(len(objetos) - 1, -1, -1):                            # de atrás hacia adelante: lo que un objeto nombra suele estar después, así sus hijos ya están reunidos cuando se le compara
+        obj = objetos[i]
+        if obj is None:
+            continue
+        ref = getattr(obj, "indirect_reference", None)
+        if ref is None or ref.idnum != i + 1 or ref.pdf is not escritor:
+            continue
+        try:
+            huella = _firma_flujo(obj, canon, escritor)
+        except Exception:                                                # noqa: BLE001  (un objeto raro se deja como está)
+            huella = None
+        if huella is None:
+            continue
+        previo = vistos.get(huella)
+        if previo is None:
+            vistos[huella] = i + 1
+        else:
+            canon[i + 1] = previo
+    if not canon:
+        return 0
+    _reapuntar(objetos, escritor, {idnum: objetos[c - 1].indirect_reference for idnum, c in canon.items()})
+    return len(canon)
+
+
+def _quitar_sin_uso(escritor, objetos: list) -> int:
+    """Quita los objetos a los que ya no llega nadie desde el catálogo: el contenido viejo de las páginas selladas, las páginas del sello, los repetidos ya reunidos.
+    Antes de borrar comprueba que todo lo que se alcanza existe; si encontrara una referencia a algo que ya no está, no borra nada (mejor un PDF más pesado que uno dañado)."""
+    n = len(objetos)
+    vivo = bytearray(n + 1)
+    pendientes: List[int] = []
+
+    def marcar(r) -> None:
+        if isinstance(r, IndirectObject) and r.pdf is escritor and 1 <= r.idnum <= n and not vivo[r.idnum]:
+            vivo[r.idnum] = 1
+            pendientes.append(r.idnum)
+
+    for valor in list(vars(escritor).values()):                          # todo lo que el escritor guarda por su cuenta: catálogo, páginas, información del documento, identificador…
+        marcar(valor if isinstance(valor, IndirectObject) else getattr(valor, "indirect_reference", None))
+    if not pendientes:
+        return 0                                                         # ni siquiera se encontró el catálogo: no se toca nada
+    while pendientes:
+        obj = objetos[pendientes.pop() - 1]
+        if obj is None:
+            return 0                                                     # algo que se alcanza ya no existe: no se borra nada
+        pila = [obj]
+        vistos = set()
+        while pila:
+            o = pila.pop()
+            if id(o) in vistos:
+                continue
+            vistos.add(id(o))
+            if isinstance(o, DictionaryObject):
+                hijos = [v for _, v in o.items()]
+            elif isinstance(o, ArrayObject):
+                hijos = list(o)
+            else:
+                continue
+            for v in hijos:
+                if isinstance(v, IndirectObject):
+                    marcar(v)
+                elif isinstance(v, (DictionaryObject, ArrayObject)):
+                    pila.append(v)
+    quitados = 0
+    for i in range(n):
+        if objetos[i] is not None and not vivo[i + 1]:
+            objetos[i] = None
+            quitados += 1
+    return quitados
+
+
+def compactar_pdf(escritor: PdfWriter) -> None:
+    """Deja el PDF más liviano antes de escribirlo: junta los flujos idénticos y quita lo que ya no usa nadie (el contenido viejo de cada página sellada).
+    Lo primero importa mucho: al unir documentos, la misma imagen o la misma fuente viene dentro de cada uno (y pypdf la copia de nuevo en cada corte), y un PDF de 2,9 MB llegaba a pesar 8,9 MB.
+    Juntar flujos idénticos no cambia cómo se ve el PDF.
+    Ya no se usa `compress_identical_objects` de pypdf: con una imagen que pasa de 75 MB ya descomprimida falla A LA MITAD (después de haber quitado objetos y antes de apuntar las referencias a los que quedan),
+    y como el error se tragaba, el PDF quedaba con las fuentes del sello borradas: el recuadro del folio salía vacío. Esta versión solo reescribe referencias hacia objetos que existen y solo borra
+    lo que comprobó que nadie usa; si algo sale mal, deja el PDF como estaba (más pesado, pero completo)."""
+    objetos = getattr(escritor, "_objects", None)
+    if not isinstance(objetos, list):                                    # una versión de pypdf que guarda sus objetos de otra manera: solo queda el PDF más grande
+        return
+    try:
+        _juntar_flujos(escritor, objetos)
+    except Exception:                                                    # noqa: BLE001
+        pass
+    try:
+        _quitar_sin_uso(escritor, objetos)
+    except Exception:                                                    # noqa: BLE001
+        pass
+    traducidos = getattr(escritor, "_id_translated", None)               # lo copiado antes de compactar ya no es lo que hay: que nada vuelva a apuntar a un objeto que se quitó
+    if isinstance(traducidos, dict):
+        traducidos.clear()
+
+
+_compactar = compactar_pdf                                               # nombre anterior, por si algo más lo usa
+
+
+def paginas_con_recursos_rotos(lector: PdfReader, exigir_fuente: bool = True) -> List[int]:
+    """Páginas (contando desde 1) cuyo contenido o cuyos recursos (fuentes, imágenes, estilos…) apuntan a objetos que no existen: en ellas el sello del folio no se vería.
+    Con `exigir_fuente`, una página sin ninguna fuente también cuenta como rota (todas las del dossier llevan sello). Debe dar [] siempre."""
+    def vivo(v) -> bool:
+        try:
+            o = v.get_object() if isinstance(v, IndirectObject) else v
+        except Exception:                                                # noqa: BLE001
+            return False
+        return o is not None and not isinstance(o, NullObject)
+
+    malas: List[int] = []
+    try:
+        paginas = list(lector.pages)
+    except Exception:                                                    # noqa: BLE001
+        return [0]
+    for i, p in enumerate(paginas, 1):
+        try:
+            bien = True
+            c = p.get("/Contents")
+            if c is None or not vivo(c):
+                bien = False
+            elif isinstance(c.get_object(), ArrayObject):
+                bien = all(vivo(x) for x in c.get_object())
+            res = p.get("/Resources")
+            if res is not None and not vivo(res):
+                bien = False
+            elif res is not None:
+                res = res.get_object()
+                for cat in ("/Font", "/XObject", "/ExtGState", "/ColorSpace", "/Pattern", "/Shading", "/Properties"):
+                    sub = res.get(cat)
+                    if sub is None:
+                        continue
+                    if not vivo(sub):
+                        bien = False
+                        break
+                    sub = sub.get_object()
+                    if hasattr(sub, "items") and not all(vivo(v) for _, v in sub.items()):
+                        bien = False
+                        break
+                if bien and exigir_fuente:
+                    fuentes = res.get("/Font")
+                    if fuentes is None or not hasattr(fuentes.get_object(), "items") or not len(fuentes.get_object()):
+                        bien = False
+            elif exigir_fuente:
+                bien = False
+            if not bien:
+                malas.append(i)
+        except Exception:                                                # noqa: BLE001
+            malas.append(i)
+    return malas
+
+
 def sellar_pdf(reader: PdfReader, folio_inicial: int, posicion: str = "inf_der", prefijo: str = "", escritor: Optional[PdfWriter] = None) -> List:
     """Devuelve la lista de páginas ya selladas (objetos de pypdf) con folios consecutivos desde `folio_inicial`.
     Las páginas se sellan una vez dentro de un escritor (`escritor`, que las deja agregadas, o uno temporal si no se da): desde pypdf 7 ya no se puede
@@ -309,6 +535,7 @@ def sellar_pdf(reader: PdfReader, folio_inicial: int, posicion: str = "inf_der",
     for p, ov in zip(paginas, overlay.pages):
         pw = _agregar(esc, p)
         pw.merge_page(ov)
+        _comprimir_pagina(pw)
         selladas.append(pw)
     return selladas
 
@@ -348,7 +575,53 @@ def _limpiar_nombre(t: str, maximo=90) -> str:
     return re.sub(r"\s{2,}", " ", t)[:maximo].strip() or "documento"
 
 
+def reparar_paginas(bytes_pdf: bytes, nombre: str = "documento") -> tuple:
+    """Devuelve (pdf, aviso). Algunos PDF están mal armados por dentro (p. ej. dos archivos pegados uno tras otro, o editados varias veces): pypdf los cuenta con 1 página y los visores
+    (Chrome, Adobe, poppler) con las 3 o 4 que de verdad tienen; si se armara el dossier con la cuenta de pypdf, las demás páginas quedarían por fuera sin avisar.
+    Se cuentan las páginas con un segundo lector (pdfium, el de Chrome); si no coinciden, pdfium reescribe el archivo completo (el dibujo queda igual) y se comprueba que ya coincidan.
+    `aviso` va vacío si no hubo nada raro. Nunca lanza excepciones: si no se puede comprobar o reparar, devuelve el mismo PDF."""
+    try:
+        n_pypdf = len(PdfReader(io.BytesIO(bytes_pdf), strict=False).pages)
+    except Exception:                                          # noqa: BLE001  (si pypdf no lo abre, lo dirá quien lo use)
+        n_pypdf = None
+    try:
+        import pypdfium2 as pdfium
+        try:
+            from nexus_ocr import _lock_pdfium as cerrojo       # pdfium no es seguro entre hilos: el mismo cerrojo que usa el OCR
+        except Exception:                                      # noqa: BLE001
+            cerrojo = threading.Lock()
+        with cerrojo:
+            doc = pdfium.PdfDocument(bytes_pdf)
+            try:
+                n_pdfium = len(doc)
+                if n_pdfium == 0 or n_pdfium == n_pypdf:
+                    return bytes_pdf, ""
+                salida = io.BytesIO()
+                doc.save(salida)
+                nuevo = salida.getvalue()
+            finally:
+                try:
+                    doc.close()
+                except Exception:                              # noqa: BLE001
+                    pass
+    except Exception:                                          # noqa: BLE001  (sin pdfium, o pdfium no lo abre: no hay con qué comparar)
+        return bytes_pdf, ""
+    try:
+        n_nuevo = len(PdfReader(io.BytesIO(nuevo), strict=False).pages)
+    except Exception:                                          # noqa: BLE001
+        n_nuevo = None
+    antes = "no lo abría" if n_pypdf is None else f"contaba {n_pypdf} página(s)"
+    if n_nuevo == n_pdfium:
+        return nuevo, (f"«{nombre}»: el PDF estaba mal armado por dentro (un lector {antes} y otro {n_pdfium}). Lo reconstruí y quedó con {n_pdfium} página(s), "
+                       f"como se ve al abrirlo; el dibujo es el mismo.")
+    return bytes_pdf, (f"⚠ «{nombre}»: el PDF está mal armado por dentro (un lector {antes} y otro {n_pdfium}) y no pude reconstruirlo: ábrelo y guárdalo de nuevo "
+                       f"como PDF (Imprimir → Guardar como PDF) antes de subirlo; si no, podrían quedar páginas por fuera.")
+
+
 def _abrir(bytes_pdf: bytes, nombre: str, avisos: List[str]) -> Optional[PdfReader]:
+    bytes_pdf, aviso = reparar_paginas(bytes_pdf, nombre)
+    if aviso:
+        avisos.append(aviso)
     try:
         r = PdfReader(io.BytesIO(bytes_pdf), strict=False)
         if r.is_encrypted:
@@ -372,7 +645,7 @@ def _num_orden(numero: str):
 
 def armar_dossier(anexos: List[dict], encabezado: dict, posicion_folio: str = "inf_der", contar_separadoras: bool = True,
                   incluir_separadoras: bool = True, tamano_hoja: str = "carta", incluir_separadora_en_cortes: bool = True,
-                  prefijo_folio: str = "", progreso=None, quitar_vinculos: bool = True) -> dict:
+                  prefijo_folio: str = "", progreso=None, quitar_vinculos: bool = True, compactar: bool = True) -> dict:
     """
     anexos: [{"numero": "4", "titulo": "...", "articulo": "Art.29 lit. b",
               "docs": [{"nombre": "x.pdf", "bytes": b"...", "tipo": "original"|"traduccion", "titulo": ""}]}]
@@ -381,6 +654,8 @@ def armar_dossier(anexos: List[dict], encabezado: dict, posicion_folio: str = "i
     Los valores por defecto son los de los dossier de Tree (medidos en dossier reales ya presentados): el folio es solo el número, en un recuadro abajo a la derecha; la separadora lleva folio y
     cuenta en el rango del anexo («Folios de este anexo: 135 – 136»); y cada PDF para SOMETER empieza con su separadora.
     quitar_vinculos: quita los hipervínculos de los documentos (la Oficina Virtual del INVIMA no los admite) y lo dice en los avisos.
+    compactar: junta las imágenes y fuentes repetidas para que el PDF pese menos. Cada PDF armado se revisa al final (que ninguna página haya perdido las fuentes del sello);
+    si alguno saliera dañado, se vuelve a armar sin compactar (pesa más, pero está completo) y se avisa.
     """
     avisos: List[str] = []
     ancho, alto = (595.0, 842.0) if str(tamano_hoja).lower() == "a4" else (612.0, 792.0)
@@ -479,24 +754,46 @@ def armar_dossier(anexos: List[dict], encabezado: dict, posicion_folio: str = "i
         for t, pg in hijos:
             w.add_outline_item(t, pg, parent=padre)
     w.add_metadata({"/Title": f"Dossier — {encabezado.get('producto', '')}".strip(" —"), "/Producer": "NexusCore"})
+    if compactar:
+        compactar_pdf(w)
     buf = io.BytesIO()
     w.write(buf)
     pdf_bytes = buf.getvalue()
+    lector = PdfReader(io.BytesIO(pdf_bytes))
+    rotas = paginas_con_recursos_rotos(lector)
+    if rotas and compactar:                                              # no debería pasar; si pasa, se arma de nuevo sin compactar: pesa más, pero el folio de cada página se ve
+        res = armar_dossier(anexos, encabezado, posicion_folio, contar_separadoras, incluir_separadoras, tamano_hoja, incluir_separadora_en_cortes,
+                            prefijo_folio, progreso, quitar_vinculos, compactar=False)
+        res["avisos"].insert(0, "El PDF se armó SIN compactar: al compactarlo quedaban páginas con las fuentes del sello dañadas (el número del folio no se habría visto). Pesa más, pero está completo.")
+        return res
+    if rotas:
+        avisos.append(f"⚠ {len(rotas)} página(s) del dossier quedaron con recursos dañados (por ejemplo la {rotas[0]}): el folio podría no verse. Revísalas antes de radicar.")
 
     # 4) Cortes SOMETER (del dossier ya foliado)
     cortes: Dict[str, bytes] = {}
-    lector = PdfReader(io.BytesIO(pdf_bytes))
-    for numero, (p_ini, p_fin, hijos, p_sep, an) in cortes_idx.items():
+
+    def _cortar(p_sep_o_ini: int, p_fin: int, hijos, juntar: bool) -> bytes:
         cw = PdfWriter()
-        desde = p_sep if (incluir_separadoras and incluir_separadora_en_cortes) else p_ini
-        for i in range(desde, p_fin + 1):
+        for i in range(p_sep_o_ini, p_fin + 1):
             cw.add_page(lector.pages[i])
-        if len(hijos) > 1:
-            for t, pg in hijos:
-                cw.add_outline_item(t, pg - desde)
+        for t, pg in hijos:                                              # un marcador por documento, también si el ítem lleva uno solo: el auditor sabe dónde empieza cada uno
+            cw.add_outline_item(t, pg - p_sep_o_ini)
+        if juntar:
+            compactar_pdf(cw)                                            # al copiar páginas del dossier vuelven a repetirse las fuentes y las imágenes
         b = io.BytesIO()
         cw.write(b)
-        cortes[f"{_limpiar_nombre(str(numero))}. {_limpiar_nombre(an['titulo'])}.pdf"] = b.getvalue()
+        return b.getvalue()
+
+    cortes_sin_compactar = []
+    for numero, (p_ini, p_fin, hijos, p_sep, an) in cortes_idx.items():
+        desde = p_sep if (incluir_separadoras and incluir_separadora_en_cortes) else p_ini
+        datos = _cortar(desde, p_fin, hijos, compactar)
+        if compactar and paginas_con_recursos_rotos(PdfReader(io.BytesIO(datos))):          # el PDF que se sube al INVIMA es este: se revisa también
+            datos = _cortar(desde, p_fin, hijos, False)
+            cortes_sin_compactar.append(str(numero))
+        cortes[f"{_limpiar_nombre(str(numero))}. {_limpiar_nombre(an['titulo'])}.pdf"] = datos
+    if cortes_sin_compactar:
+        avisos.append(f"Los PDF de SOMETER de los anexos {', '.join(cortes_sin_compactar)} se armaron sin compactar (al compactarlos quedaban páginas dañadas): pesan más, pero están completos.")
     for fila in plan:
         fila["Archivo SOMETER"] = f"{_limpiar_nombre(str(fila['Anexo']))}. {_limpiar_nombre(fila['Título del anexo'])}.pdf"
     return {"pdf": pdf_bytes, "plan": plan, "cortes": cortes, "total_folios": total_folios,

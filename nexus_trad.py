@@ -76,9 +76,13 @@ def _norm(s: str) -> str:
 _RE_DESIGNACION = re.compile(
     r"traductor(?:a)?\s+(?:oficial|publico|publica|jurado|jurada|juramentado|juramentada|certificado|certificada|autorizado|autorizada|acreditado|acreditada)|"
     r"interprete\s+(?:oficial|publico|jurado)|traduccion\s+oficial|traduccion\s+jurada|official\s+translat|sworn\s+translat|certified\s+translat|"
-    r"traductor(?:a)?\s+e\s+interprete\s+oficial")
+    r"traductor(?:a)?\s+e\s+interprete\s+oficial|"
+    # el sello leído por OCR sale con letras comidas: «Traductor ¢ interpre! Oficial», «Traductor e lnterprete Oficia|»
+    r"traductor(?:a)?\W+(?:\w{1,2}\W+)?[il]nterpr\w*\W+(?:\w{1,2}\W+)?(?:ofi?c\w{0,5}|publico|jurado)")
 _RE_NUMERO = re.compile(
-    r"(?:resolucion|res\.|certificado\s+de\s+idoneidad|idoneidad|registro|licencia|matricula|credencial|autorizacion)\W{0,30}(?:n[o°º]?\.?|numero|#|nro\.?)?\W{0,8}\d{2,}")
+    r"(?:resolucion|res\.|certificado\s+de\s+idoneidad|idoneidad|registro|licencia|matricula|credencial|autorizacion)\W{0,30}(?:n[o°º]?\.?|numero|#|nro\.?)?\W{0,8}\d{2,}|"
+    # la firma del traductor: «… Traductor e Intérprete Oficial · Inglés-Español · Certificado No. 0217 …» (un «certificado No.» suelto es el del documento, no el del traductor)
+    r"(?:traductor|traductora|interprete)\W+(?:\w+\W+){0,14}?certificado\W{0,3}(?:n[o°º]?\.?|numero|nro\.?)\W{0,8}\d{2,}")
 _RE_ENTIDAD = re.compile(r"cancilleria|ministerio\s+de\s+relaciones\s+exteriores|ministerio\s+de\s+justicia|ministerio\s+de\s+educacion|juzgado|despacho\s+judicial")
 _RE_FIDELIDAD = re.compile(
     r"traduccion\s+(?:fiel|completa|exacta)|fiel\s+traduccion|fiel\s+y\s+completa|la\s+presente\s+traduccion|la\s+anterior\s+traduccion|el\s+presente\s+documento\s+es\s+(?:una\s+)?traduccion|"
@@ -148,14 +152,43 @@ def tiene_firma_digital(pdf_bytes: bytes) -> bool:
     return False
 
 
+# Las directivas europeas se citan en el idioma del texto: «2014/53/EU» → «2014/53/UE», «1999/519/EC» → «1999/519/CE», «89/336/EEC» → «89/336/CEE».
+_RE_SUFIJO_DIRECTIVA = re.compile(r"(?<=\d)(ce|ue|cee)$")
+_SUFIJO_DIRECTIVA = {"ce": "ec", "ue": "eu", "cee": "eec"}
+
+
+def _fechas_y_texto(texto: str):
+    """Las fechas del texto escritas de cualquier modo («2025-01-22», «22/01/2025», «22 de enero de 2025», «January 22, 2025» son la misma) y el texto sin ellas.
+    Si no se puede leer una fecha, el texto queda como venía."""
+    try:
+        import nexus_someter as ns                                   # el mismo lector de fechas con que se emparejan original y traducción
+        return ns._fechas(ns._sin_tildes(str(texto or "")).lower())
+    except Exception:                                                # noqa: BLE001
+        return [], str(texto or "")
+
+
 def _tokens(paginas: List[str]) -> set:
     res = set()
     for t in paginas:
-        for m in _RE_TOKEN.findall(t or ""):
+        fechas, texto = _fechas_y_texto(t)
+        res.update(fechas)
+        for m in _RE_TOKEN.findall(texto or ""):
             tk = re.sub(r"[^a-z0-9]", "", m.lower())
             if len(tk) >= 4 and not tk.isalpha():
-                res.add(tk)
+                res.add(_RE_SUFIJO_DIRECTIVA.sub(lambda x: _SUFIJO_DIRECTIVA[x.group(1)], tk))
     return res
+
+
+def _mostrar_token(tk: str) -> str:
+    """Cómo se le muestra a la persona un número o código que falta. Una fecha se guarda sin saber cuál es el día y cuál el mes («fecha:01-2025-22»): se muestra
+    como «fecha 01-22-2025» (los dos números menores, de menor a mayor, y el año al final)."""
+    if tk.startswith("fecha:"):
+        partes = tk[len("fecha:"):].split("-")
+        años = [x for x in partes if len(x) == 4]
+        otros = sorted(x for x in partes if len(x) != 4)
+        if len(años) == 1 and len(otros) == 2:
+            return f"fecha {otros[0]}-{otros[1]}-{años[0]}"
+    return tk
 
 
 def revisar_traduccion(paginas_traduccion: List[str], paginas_original: Optional[List[str]] = None, original_ocr: bool = False, traduccion_ocr: bool = False,
@@ -269,7 +302,7 @@ def revisar_traduccion(paginas_traduccion: List[str], paginas_original: Optional
             umbral = FRACCION_FALTANTE_OCR if original_ocr else FRACCION_FALTANTE_REV
             res.faltan_tokens = faltan
             if len(faltan) >= 3 and len(faltan) / len(t_orig) >= umbral:
-                poner(8, REV, f"{len(faltan)} de {len(t_orig)} números o códigos del original no aparecen en la traducción (ej.: {', '.join(faltan[:8])})."
+                poner(8, REV, f"{len(faltan)} de {len(t_orig)} números o códigos del original no aparecen en la traducción (ej.: {', '.join(_mostrar_token(x) for x in faltan[:8])})."
                       + (" El original se leyó por OCR: pueden ser errores de lectura." if original_ocr else ""))
             else:
                 poner(8, OK, f"{len(t_orig) - len(faltan)} de {len(t_orig)} números y códigos del original están en la traducción.")

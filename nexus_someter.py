@@ -66,6 +66,11 @@ def hash_corto(datos: bytes) -> str:
     return hashlib.sha256(datos).hexdigest()[:16]
 
 
+def id_base(id_: str) -> str:
+    """El identificador del contenido: cuando el mismo archivo va en dos ítems, el segundo lleva «~2» al final para no confundirse con el primero."""
+    return str(id_).split("~")[0]
+
+
 def _sin_tildes(s: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKD", str(s or "")) if not unicodedata.combining(c))
 
@@ -211,7 +216,9 @@ _REGLAS: Dict[str, List[Tuple[str, float, float]]] = {
     "ERL": [(r"camara de comercio|existencia y representacion|\berl\b|\brues\b|matricula mercantil|certificate of incorporation|good standing|commercial register|"
              r"company registry|business registration|registro mercantil|certificado de existencia", 5, 0),
             (r"camara de comercio|existencia y representacion legal|matricula mercantil|certificate of incorporation|certificate of good standing|commercial register|"
-             r"registro unico empresarial|business registration certificate", 0, 4)],
+             r"registro unico empresarial|business registration certificate", 0, 4),
+            # un certificado de la cámara dice las tres cosas, y todas suman (la carta del contador y la cédula también dicen «microempresa» y «cédula de ciudadanía»)
+            (r"existencia y representacion legal", 0, 2), (r"matricula mercantil", 0, 1.5), (r"camara de comercio", 0, 1.5)],
     "CCAA": [(r"\bccaa\b|capacidad de almacenamiento|\bbpm\b|buenas practicas de manufactura|almacenamiento y acondicionamiento", 5, 0),
              (r"capacidad de almacenamiento|almacenamiento y o acondicionamiento|almacenamiento y acondicionamiento|buenas practicas de manufactura|\bccaa\b", 0, 5)],
     # Los insertos, prospectos y manuales van en el numeral 8 (en el 14 van solo las etiquetas)
@@ -244,8 +251,12 @@ _REGLAS: Dict[str, List[Tuple[str, float, float]]] = {
     "CERT CALIDAD": [(r"certificado de calidad|quality certificate|certificate of quality", 5, 0), (r"certificado de calidad|certificate of quality", 0, 4)],
     "DECL IMPORTADOR TC": [(r"tecnologia controlada.*importador|importador.*tecnologia controlada|controlled technology.*importer", 6, 4)],
     "DECL FABRICANTE TC": [(r"tecnologia controlada.*fabricante|fabricante.*tecnologia controlada|controlled technology.*manufacturer", 6, 4)],
-    SIGLA_EXENCION: [(r"carta del contador|contador publico|tarjeta profesional|cedula|exencion|microempresa|ley 2069|junta central de contadores", 4, 0),
-                     (r"contador publico|tarjeta profesional|cedula de ciudadania|junta central de contadores|microempresa|ley 2069", 0, 4)],
+    SIGLA_EXENCION: [(r"carta del contador|contador publico|tarjeta profesional|cedula|exencion|microempresa|ley 2069|junta central de contadores|"
+                      r"certific\w* (de )?ingresos|certific\w* (de )?microempresa", 4, 0),
+                     (r"contador publico|tarjeta profesional|cedula de ciudadania|junta central de contadores|microempresa|ley 2069", 0, 4),
+                     # marcas propias de la carta del contador: cada una suma (una cámara de comercio también dice «cédula de ciudadanía» y «microempresa», pero no estas)
+                     (r"contador publico", 0, 1.5), (r"tarjeta profesional", 0, 1.5), (r"junta central de contadores", 0, 1.5), (r"ley 2069", 0, 1.5),
+                     (r"certificacion de ingresos|certificado de ingresos|caracteristicas de la empresa", 0, 1.5)],
     SIGLA_CESION: [(r"cesion de tarifa|cesion tarifa", 6, 5)],
 }
 _REGLAS_C = {k: [(re.compile(p), wn, wt) for p, wn, wt in v] for k, v in _REGLAS.items()}
@@ -254,8 +265,27 @@ UMBRAL_ALTA, UMBRAL_MEDIA, MARGEN_ALTA, MARGEN_MEDIA = 6.0, 3.5, 3.0, 2.0
 MAX_CARACTERES_CLASIFICACION = 9000
 
 
-def subtipo_exencion(texto_norm: str) -> str:
-    """Cuál de los tres documentos de la exención parece ser (carta del contador, cédula o tarjeta profesional), o «»."""
+def subtipo_exencion(texto_norm: str, nombre_norm: str = "") -> str:
+    """Cuál de los tres documentos de la exención parece ser (carta del contador, cédula o tarjeta profesional), o «».
+    `texto_norm`: el nombre y las primeras páginas, normalizados; `nombre_norm`: solo el nombre del archivo, que manda cuando lo dice."""
+    if re.search(r"antecedentes disciplinarios", texto_norm):          # el certificado de la Junta Central de Contadores no es la tarjeta: no se confunde con ella
+        return ""
+    # un archivo llamado «tarjeta profesional» o «cédula» es eso aunque su texto mencione otra cosa; el de «certificación de ingresos» o «contador» es la carta
+    if nombre_norm:
+        if re.search(r"tarjeta profesional|junta central", nombre_norm):
+            return "tarjeta_profesional"
+        if re.search(r"cedula", nombre_norm):
+            return "cedula"
+        if re.search(r"carta del contador|certific\w* (de )?(ingresos|microempresa|tamano|mipyme|clasificacion)|tamano (de la )?empresa|tamano empresarial|mipyme|contador", nombre_norm):
+            return "carta_contador"
+    # la carta del contador también nombra su tarjeta profesional y la Junta («Contador Público con Tarjeta Profesional No. …, inscrito ante la Junta Central de Contadores, CERTIFICO QUE…»):
+    # si certifica algo de la empresa es la carta, no la tarjeta
+    if re.search(r"\bcertifico\b|\bcertifica que\b|\bhago constar\b|\bhace constar\b|\bcertificamos\b|\bmanifiesto que\b|\bdeclaro que la informacion\b", texto_norm) \
+            and re.search(r"contador|revisor fiscal", texto_norm) and re.search(r"ingresos|microempresa|sociedad|\bnit\b|empresa", texto_norm):
+        return "carta_contador"
+    # la certificación del tamaño de la empresa tiene marcas propias que ni la tarjeta ni la cédula traen (el decreto que clasifica a las empresas por su tamaño, «MIPYME»…)
+    if re.search(r"decreto (no )?\.?\s*957|certificacion mipyme|tamano empresarial|tamano de (la )?empresa|clasificacion empresarial|clase de empresa", texto_norm) and re.search(r"contador|revisor fiscal", texto_norm):
+        return "carta_contador"
     if re.search(r"tarjeta profesional|junta central de contadores", texto_norm):
         return "tarjeta_profesional"
     if re.search(r"cedula|republica de colombia identificacion personal", texto_norm):
@@ -286,12 +316,15 @@ class Analisis:
     idioma_props: Dict[str, float] = field(default_factory=dict)
     idioma_por_pagina: List[str] = field(default_factory=list)
     idioma_fuente: str = "sin_texto"
+    idioma_pag_es: int = -1                            # páginas con español y páginas con otro idioma (ver nexus_idioma.Idioma); -1: no se contó
+    idioma_pag_otro: int = -1
     anclas: List[str] = field(default_factory=list)    # fechas, números y códigos del texto: lo que una traducción conserva (con ellos se emparejan original y traducción)
 
     @property
     def idioma(self) -> "ni.Idioma":
         return ni.Idioma(proporciones=dict(self.idioma_props), principal=self.idioma_principal, confiable=self.idioma_confiable,
-                         por_pagina=list(self.idioma_por_pagina), n_paginas=self.n_paginas, fuente=self.idioma_fuente)
+                         por_pagina=list(self.idioma_por_pagina), n_paginas=self.n_paginas, fuente=self.idioma_fuente,
+                         pag_es=self.idioma_pag_es, pag_otro=self.idioma_pag_otro)
 
     @property
     def es_pdf_valido(self) -> bool:
@@ -343,14 +376,63 @@ def _llenar_idioma(an: Analisis, info: "ncv.InfoPDF") -> None:
     i = ni.idioma_de_info(info)
     an.idioma_principal, an.idioma_confiable, an.idioma_props = i.principal, i.confiable, dict(i.proporciones)
     an.idioma_por_pagina, an.idioma_fuente = list(i.por_pagina), i.fuente
+    an.idioma_pag_es, an.idioma_pag_otro = i.pag_es, i.pag_otro
 
 
-def analizar_archivos(archivos: List[Tuple[str, bytes]], usar_ocr: bool = True, progreso=None) -> List[Analisis]:
-    """Analiza varios archivos. El OCR de todos los escaneos corre a la vez (de a 2 páginas), no uno detrás de otro."""
+def separar_repetidos(entradas: List[Tuple[str, bytes]], existentes: Optional[List[Tuple[str, bytes]]] = None) -> Tuple[List[Tuple[str, bytes]], List[str]]:
+    """De los archivos que llegan deja los que no repiten a otro ya cargado, y avisa de los que salta. Devuelve (los que entran, los avisos).
+    Mismo contenido y mismo ítem (o el nombre no dice el ítem): es el mismo archivo otra vez, se salta.
+    Mismo contenido pero el nombre lo pone en OTRO ítem: entra como documento aparte. El equipo usa un mismo estudio en dos ítems (p. ej. como «11. Método de esterilización»
+    y como «13. Vida útil») y en el dossier ese estudio va dos veces, cada una con sus folios; saltarlo dejaba el segundo ítem sin documento."""
+    vistos: Dict[str, List[Tuple[str, Optional[int]]]] = {}
+    for nombre, datos in (existentes or []):
+        vistos.setdefault(hash_corto(datos), []).append((nombre, parsear_nombre(nombre).numeral))
+    nuevos: List[Tuple[str, bytes]] = []
+    avisos: List[str] = []
+    for nombre, datos in entradas:
+        h = hash_corto(datos)
+        num = parsear_nombre(nombre).numeral
+        previos = vistos.get(h, [])
+        if previos:
+            mismos = [p for p in previos if p[1] is None or num is None or p[1] == num]
+            if mismos:
+                avisos.append(f"«{nombre}» ya estaba (es el mismo archivo que «{mismos[0][0]}»): no lo repetí.")
+                continue
+            avisos.append(f"«{nombre}» es el mismo archivo que «{previos[0][0]}», pero su nombre lo pone en otro ítem (el {num}): lo tomé también como documento de ese ítem.")
+        vistos.setdefault(h, []).append((nombre, num))
+        nuevos.append((nombre, datos))
+    return nuevos, avisos
+
+
+def normalizar_pdfs(archivos: List[Tuple[str, bytes]]) -> Tuple[List[Tuple[str, bytes]], List[str]]:
+    """Antes de leer los PDF: los que están mal armados por dentro (pypdf les cuenta menos páginas de las que tienen y los visores sí las ven) se reconstruyen, para que el
+    análisis, el auditor y el dossier trabajen sobre todas las páginas. Devuelve ([(nombre, pdf)], avisos para la persona). Lo que no es PDF pasa igual."""
+    import nexus_dossier as nd
+    salida: List[Tuple[str, bytes]] = []
+    avisos: List[str] = []
+    for nombre, datos in archivos:
+        if _extension(nombre) in EXT_PDF:
+            datos, aviso = nd.reparar_paginas(datos, nombre)
+            if aviso:
+                avisos.append(aviso)
+        salida.append((nombre, datos))
+    return salida, avisos
+
+
+def analizar_archivos(archivos: List[Tuple[str, bytes]], usar_ocr: bool = True, progreso=None, ids_usados=None) -> List[Analisis]:
+    """Analiza varios archivos. El OCR de todos los escaneos corre a la vez (de a 2 páginas), no uno detrás de otro.
+    Cada análisis lleva un identificador propio: el del contenido, o el del contenido con «~2», «~3»… si ese ya lo tiene otro archivo (de esta lista o de `ids_usados`)."""
     pendientes = []
     res: List[Analisis] = []
+    usados = set(ids_usados or ())
     for k, (nombre, datos) in enumerate(archivos):
-        an = Analisis(id=hash_corto(datos), nombre=nombre, ext=_extension(nombre), tamano=len(datos), nombre_parseado=parsear_nombre(nombre))
+        id_ = hash_corto(datos)
+        n_copia = 2
+        while id_ in usados:
+            id_ = f"{hash_corto(datos)}~{n_copia}"
+            n_copia += 1
+        usados.add(id_)
+        an = Analisis(id=id_, nombre=nombre, ext=_extension(nombre), tamano=len(datos), nombre_parseado=parsear_nombre(nombre))
         an.es_imagen = an.ext in EXT_IMAGEN
         an.es_excel = an.ext in EXT_EXCEL
         pdf = None
@@ -407,6 +489,7 @@ class Sugerencia:
     razon: str = ""
     subtipo: str = ""                # exención: carta_contador | cedula | tarjeta_profesional
     puntajes: Dict[str, float] = field(default_factory=dict)
+    conflicto: str = ""              # el número del nombre dice un ítem y el contenido claramente otro (se explica aquí para avisarle a la persona)
 
 
 def puntuar(an: Analisis, siglas_posibles) -> Dict[str, float]:
@@ -426,27 +509,72 @@ def puntuar(an: Analisis, siglas_posibles) -> Dict[str, float]:
     return res
 
 
+def _otro_item_por_contenido(an: Analisis, plan: "nt.Plan", it: "nt.ItemAnexo") -> Optional[Tuple[str, float]]:
+    """El número del nombre dice el ítem `it`, pero ni el nombre ni el texto traen nada de ese ítem y sí, con claridad, de otro: (sigla del otro, puntaje) o None.
+    Solo cuando el ítem del número se puede reconocer por palabras (el formulario no) y no hay NINGUNA señal de él: un número bien puesto nunca se contradice."""
+    if it.clave == "FORMULARIO" or sigla_canonica(it.clave) not in _REGLAS_C:
+        return None
+    p = puntuar(an, [i.clave for i in plan.anexos if i.n is not None and i.clave not in ("FORMULARIO", "PAGO")] + [SIGLA_EXENCION, SIGLA_CESION])
+    if p.get(it.clave, 0) > 0 or not p:
+        return None
+    orden = sorted(p.items(), key=lambda kv: -kv[1])
+    mejor, s1 = orden[0]
+    s2 = orden[1][1] if len(orden) > 1 else 0.0
+    if mejor != it.clave and s1 >= UMBRAL_MEDIA and s1 - s2 >= MARGEN_MEDIA:
+        return mejor, s1
+    return None
+
+
 def reconocer(an: Analisis, plan: "nt.Plan") -> Sugerencia:
-    """A qué ítem del plan pertenece el documento: primero el número de su nombre, después las palabras de su nombre y de sus primeras páginas."""
+    """A qué ítem del plan pertenece el documento: primero el número de su nombre, después las palabras de su nombre y de sus primeras páginas.
+    Si el número dice un ítem y el contenido —sin ninguna señal de ese ítem— dice claramente otro, el número se respeta y se avisa (`conflicto`); solo los documentos de la
+    exención y de la cesión de tarifa, que no tienen numeral propio, van por su contenido: con el número del Poder o del pago se perderían."""
     por_n = {it.n: it for it in plan.anexos if it.n is not None}
     por_clave = {it.clave: it for it in plan.anexos}
     nom = an.nombre_parseado
-    # 0. cesión de tarifa (no es un ítem del formulario)
-    if nom.numeral == 0 or re.search(r"cesion (de )?tarifa", _norm(nom.original)):
+    # 0. cesión de tarifa (no es un ítem del formulario): el nombre lo dice, o empieza por «0.» y el contenido está de acuerdo
+    if re.search(r"cesion (de )?tarifa", _norm(nom.original)):
         return Sugerencia(SIGLA_CESION, "alta", "numero", "Va a SOMETER tal cual («0. CESIÓN DE TARIFA»): no se folia.")
-    # 1. el número del nombre
     obs = ""
+    if nom.numeral == 0:
+        # el «0.» es la costumbre de la cesión, pero en las carpetas también lo llevan los documentos del contador (la exención) o una carta suelta: se confirma con el contenido
+        p0 = puntuar(an, [SIGLA_CESION, SIGLA_EXENCION])
+        ces, exe = p0.get(SIGLA_CESION, 0.0), p0.get(SIGLA_EXENCION, 0.0)
+        if ces >= UMBRAL_MEDIA and ces >= exe:
+            return Sugerencia(SIGLA_CESION, "alta", "numero", "Va a SOMETER tal cual («0. CESIÓN DE TARIFA»): no se folia.")
+        if exe >= UMBRAL_MEDIA and exe > ces:
+            return Sugerencia(SIGLA_EXENCION, "alta" if (exe >= UMBRAL_ALTA and exe - ces >= MARGEN_ALTA) else "media", "palabras",
+                              "El nombre empieza por 0, pero el contenido es de la exención de tarifa (va primero dentro del ítem 6).", puntajes=p0,
+                              subtipo=subtipo_exencion(_norm(nom.original + " " + an.texto), _norm(nom.original)))
+        if not (an.texto or "").strip():
+            return Sugerencia(SIGLA_CESION, "media", "numero", "El nombre empieza por 0 (la cesión de tarifa), pero no pude leer el documento: confírmalo.")
+        obs = "El nombre empieza por 0 (la cesión de tarifa), pero el contenido no habla de eso. "
+    # 1. el número del nombre
     if nom.numeral is not None:
         it = por_n.get(nom.numeral)
         if it is not None:
             sug = Sugerencia(it.clave, "alta", "numero", f"El nombre empieza por {nom.numeral} («{it.titulo[:50]}»).")
             if nom.numeral == ITEM_ERL:                          # en el ítem 6 también van los tres documentos de la exención
                 p = puntuar(an, [SIGLA_EXENCION, "ERL"])
-                if p.get(SIGLA_EXENCION, 0) > p.get("ERL", 0) and p.get(SIGLA_EXENCION, 0) >= UMBRAL_MEDIA:
-                    sug.sigla, sug.subtipo = SIGLA_EXENCION, subtipo_exencion(_norm(nom.original + " " + an.texto))
+                if p.get(SIGLA_EXENCION, 0) - p.get("ERL", 0) >= MARGEN_MEDIA and p.get(SIGLA_EXENCION, 0) >= UMBRAL_MEDIA:
+                    sug.sigla, sug.subtipo = SIGLA_EXENCION, subtipo_exencion(_norm(nom.original + " " + an.texto), _norm(nom.original))
                     sug.razon = "Documento de la exención de tarifa (va primero dentro del ítem 6)."
+            else:
+                otro = _otro_item_por_contenido(an, plan, it)
+                if otro is not None:
+                    sigla, _pt = otro
+                    it_otro = next((i for i in plan.anexos if i.clave == sigla), None)
+                    destino = (f"{it_otro.n}. {it_otro.titulo[:40]}" if it_otro is not None and it_otro.n is not None
+                               else ("la exención de tarifa" if sigla == SIGLA_EXENCION else "la cesión de tarifa"))
+                    aviso = f"el nombre empieza por {nom.numeral} («{it.titulo[:40]}») pero el contenido parece de {destino}"
+                    if sigla in (SIGLA_EXENCION, SIGLA_CESION):
+                        # la exención y la cesión de tarifa no tienen numeral propio en el formulario: el que les ponga el equipo (2, 3…) es de costumbre, y con él se perderían
+                        sug = Sugerencia(sigla, "media", "palabras", f"El nombre dice {nom.numeral} («{it.titulo[:40]}»), pero el contenido es de {destino}.",
+                                         subtipo=subtipo_exencion(_norm(nom.original + " " + an.texto), _norm(nom.original)) if sigla == SIGLA_EXENCION else "", conflicto=aviso + ": lo puse ahí; revísalo.")
+                    else:
+                        sug.conflicto = aviso + ". Respeté tu número; si no es así, cámbialo en «✏️ Corregir un documento»."
             return sug
-        obs = f"El número {nom.numeral} del nombre no existe en el formulario de este trámite. "
+        obs = obs or f"El número {nom.numeral} del nombre no existe en el formulario de este trámite. "
     # 2. palabras
     posibles = [it.clave for it in plan.anexos] + [SIGLA_EXENCION, SIGLA_CESION]
     p = puntuar(an, posibles)
@@ -463,7 +591,7 @@ def reconocer(an: Analisis, plan: "nt.Plan") -> Sugerencia:
         return Sugerencia("", "baja", "palabras", obs + f"No es claro de qué ítem es (parece: {alternativas}). Elígelo.", puntajes=p)
     sig = Sugerencia(mejor, confianza, "palabras", obs + "Reconocido por las palabras de su nombre y de sus primeras páginas.", puntajes=p)
     if mejor == SIGLA_EXENCION:
-        sig.subtipo = subtipo_exencion(_norm(nom.original + " " + an.texto))
+        sig.subtipo = subtipo_exencion(_norm(nom.original + " " + an.texto), _norm(nom.original))
     return sig
 
 
@@ -491,12 +619,13 @@ class Asignacion:
     origen: str = ""                   # numero | palabras | manual
     confianza: str = ""                # alta | media | baja
     razon: str = ""
+    conflicto: str = ""                # el número del nombre decía otro ítem que el contenido (ver `reconocer`)
 
 
 def nueva_asignacion(an: Analisis, sug: Sugerencia) -> Asignacion:
     nom = an.nombre_parseado
     return Asignacion(id=an.id, clave=sug.sigla, letra=nom.letra, base="" if nombre_generico(nom.descripcion) else nom.descripcion,
-                      subtipo=sug.subtipo, origen=sug.origen, confianza=sug.confianza, razon=sug.razon)
+                      subtipo=sug.subtipo, origen=sug.origen, confianza=sug.confianza, razon=sug.razon, conflicto=sug.conflicto)
 
 
 # --------------------------------------------------------------------------------------------- idioma de cada documento
@@ -633,6 +762,16 @@ def _fechas_cjk(txt: str) -> Tuple[List[str], str]:
     return res, _RE_FECHA_CJK.sub(cjk, txt)
 
 
+_UNIDADES = "nm|mm|cm|km|ms|hz|khz|mhz|ghz|mw|kw|w|mv|kv|v|ma|kg|mg|ml|mpa|kpa|bar|psi|db|dba|kj|j"
+_RE_NUM_UNIDAD = re.compile(rf"(?<![a-z0-9.,])(\d{{1,3}}(?:[ \u00a0]\d{{3}})+(?:[.,]\d+)?|\d+(?:[.,]\d+)*)\s*({_UNIDADES})(?![a-z0-9])")
+
+
+def _unir_unidades(txt: str) -> str:
+    """Una medida es el mismo código escrita «1470nm», «1470 nm» o «1470\xa0\xa0nm» (los espacios duros que deja una traducción), y «1,5 W» = «1.5W»: sin esto, un
+    informe técnico y su traducción casi no comparten códigos aunque tengan las mismas medidas."""
+    return _RE_NUM_UNIDAD.sub(lambda m: re.sub(r"[.,\s]", "", m.group(1)) + m.group(2), txt)
+
+
 def _es_año(tk: str) -> bool:
     return bool(re.fullmatch(r"(19|20)\d\d", tk))
 
@@ -645,6 +784,7 @@ def extraer_anclas(paginas: List[str], maximo: int = MAX_ANCLAS) -> List[str]:
     for pag in paginas or []:
         f_cjk, crudo = _fechas_cjk(str(pag or "").lower())
         fechas, txt = _fechas(_sin_tildes(crudo))
+        txt = _unir_unidades(txt)
         res.update(f_cjk)
         res.update(fechas)
         for m in _RE_ANCLA.findall(txt):
@@ -713,6 +853,40 @@ def similitud(o: Analisis, t: Analisis, frecuencias: Optional[Dict[str, int]] = 
     return Parecido(cod * (0.5 + 0.5 * pag), len(comun), pag, ev)
 
 
+SUGERIR_MIN, SUGERIR_COMUNES, SUGERIR_PAGINAS = 0.4, 6, 0.8      # un documento en español que se parece a uno en otro idioma del mismo ítem, pero no alcanza para darlo por traducción: se sugiere
+CODIGOS_PROPIOS_TRADUCCION = 4                # códigos propios (de pocos documentos) que puede traer una traducción que el original no tiene
+COBERTURA_MIN = 0.45          # dos documentos del MISMO ítem que comparten esta parte de sus códigos (y al menos COBERTURA_COMUNES) se parecen aunque todo sea común
+COBERTURA_COMUNES = 6
+_RE_NORMA = re.compile(r"[a-z]?\d{3,6}(?:-\d+){0,3}(?:[:.]\d{2,4})?(?:/a\d*(?::\d{3,4})?)?|a\d:\d{3,4}|\d:\d{3,4}")
+
+
+def _es_norma(tk: str) -> bool:
+    """«10993-1:2018», «f1980:2016», «a1:2012», «60601»: la cita de una norma (o un número corto). Está en todo documento que la menciona, así que no dice de qué
+    documento se trata (y el OCR y la traducción la escriben distinto: «10993-1:2018», «10993-1: 2018»). Un lote, un certificado, una referencia o un correo no lo son."""
+    return bool(_RE_NORMA.fullmatch(tk))
+
+
+def _parecen_por_cobertura(o: Analisis, t: Analisis, frecuencias: Dict[str, int]) -> Tuple[bool, int, float]:
+    """(vale, códigos iguales, parte de los códigos del documento con menos que está en el otro), SIN restarle valor a los que están en muchos documentos: un listado
+    de normas o un certificado de análisis solo trae números que están en todo el trámite (las normas, el producto) y su traducción comparte casi todos.
+    No vale si cada uno tiene tres o más códigos PROPIOS (de pocos documentos, que no son normas) que el otro no tiene: una traducción conserva los suyos."""
+    a, b = set(o.anclas), set(t.anclas)
+    if not (a and b):
+        return False, 0, 0.0
+    comun = len(a & b)
+    cob = comun / min(len(a), len(b))
+    if comun < COBERTURA_COMUNES or cob < COBERTURA_MIN:
+        return False, comun, cob
+    propios = lambda x: sum(1 for k in x if frecuencias.get(k, 2) <= 2 and not _es_norma(k))
+    # una traducción conserva los códigos del original y a lo sumo agrega los suyos (la constancia del traductor: resolución, fecha, registro): con cuatro o más códigos
+    # propios que el original no tiene, es otro documento que solo cita lo mismo (los códigos del producto)
+    if propios(b - a) >= CODIGOS_PROPIOS_TRADUCCION:
+        return False, comun, cob
+    if propios(a - b) >= 3 and propios(b - a) >= 3:
+        return False, comun, cob
+    return True, comun, cob
+
+
 def _item_de(plan: "nt.Plan", a: Asignacion) -> Optional["nt.ItemAnexo"]:
     clave = "ERL" if a.clave == SIGLA_EXENCION else a.clave
     for it in plan.anexos:
@@ -727,7 +901,8 @@ def claves_validas(plan: "nt.Plan") -> set:
 
 def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis]) -> List[str]:
     """Pone a cada traducción el original que traduce, mirando el contenido (nunca el nombre del archivo):
-      · un documento que la persona subió como traducción se empareja con el original que más se le parece (códigos y fechas iguales, páginas);
+      · un documento que la persona subió como traducción se empareja con el original que más se le parece (códigos y fechas iguales, páginas; dentro del mismo
+        ítem también cuenta que comparta la mayor parte de sus códigos aunque estén en muchos documentos, como en un listado de normas);
       · un documento en español que se parece mucho a uno en otro idioma del mismo ítem (y no lo dijo la persona) se reconoce como su traducción;
       · una traducción toma el ítem de su original (aunque su nombre no diga nada);
       · el par que más se parece se queda con su original (ese original ya no cuenta para las demás traducciones, y eso aclara las dudas que quedaban);
@@ -765,6 +940,8 @@ def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis])
         """Los dos tienen texto de sobra y no comparten ningún código propio (a lo sumo el membrete u otros datos que están en muchos documentos)."""
         if len(an[o.id].anclas) < 6 or len(an[t.id].anclas) < 6:
             return False
+        if _parecen_por_cobertura(an[o.id], an[t.id], frecuencias)[0]:      # un listado de normas solo trae códigos que están en todo el trámite
+            return False
         return not any(frecuencias.get(k, 2) <= 3 for k in set(an[o.id].anclas) & set(an[t.id].anclas))
 
     def nombre(x: Asignacion) -> str:
@@ -776,7 +953,7 @@ def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis])
     posibles = [t for t in act if not t.rol_manual and t.rol == "original" and en_espanol(t)]
 
     # --- 1) los pares que mejor se parecen por contenido
-    cand_de: Dict[str, List[Tuple[float, int, float, float, Asignacion]]] = {}
+    cand_de: Dict[str, List[Tuple[float, int, float, float, Asignacion, bool]]] = {}
     for t in declaradas + posibles:
         auto = t in posibles
         cands = []
@@ -784,6 +961,12 @@ def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis])
             if o is t or o.id in ocupados:
                 continue
             sc, comun, pag, ev = similitud(an[o.id], an[t.id], frecuencias)
+            rescatado = False
+            if (sc < DECLARADA_MIN or ev < DECLARADA_EVIDENCIA) and pag >= 0.8 and numero_item(t) is not None and numero_item(t) == numero_item(o):
+                vale, n_comun, cob = _parecen_por_cobertura(an[o.id], an[t.id], frecuencias)       # solo cuando el parecido normal no alcanza
+                if vale:
+                    sc, ev = max(sc, (0.2 + 0.5 * cob) * (0.2 + 0.8 * pag)), max(ev, 0.5 * n_comun)
+                    rescatado = True
             if auto:
                 if sc < AUTO_MIN or ev < (AUTO_EVIDENCIA if t.clave else AUTO_EVIDENCIA + 1) or pag < AUTO_PAGINAS:
                     continue
@@ -797,7 +980,11 @@ def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis])
                     continue                                        # sin un código propio en común, solo las páginas: únicamente vale en documentos largos
                 if not mismo_item(t, o) and t.origen in ("numero", "manual"):
                     continue
-            cands.append((sc, comun, pag, ev, o))
+            cands.append((sc, comun, pag, ev, o, rescatado))
+        # lo rescatado por cobertura vale menos que lo que pasa por el parecido normal: sin esto, el informe de al lado (otro del mismo ítem y del mismo producto, que
+        # comparte los mismos códigos) quedaba con un puntaje más alto que el original de verdad y las traducciones se cruzaban
+        if any(not c[5] for c in cands):
+            cands = [c for c in cands if not c[5]]
         # un documento sin texto (un escaneado sin leer) solo tiene sus páginas: no compite con uno que comparte códigos propios de sobra
         if any(c[1] >= 5 and c[3] >= AUTO_EVIDENCIA for c in cands):
             cands = [c for c in cands if c[1]]
@@ -820,7 +1007,7 @@ def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis])
                     elegibles.append((e[0][0], nombre(t), t, e[0]))
         if not elegibles:
             break
-        _sc, _n, t, (sc, comun, pag, _ev, o) = min(elegibles, key=lambda e: (-e[0], e[1]))
+        _sc, _n, t, (sc, comun, pag, _ev, o, _resc) = min(elegibles, key=lambda e: (e[3][5], -e[0], e[1]))      # primero los pares del parecido normal, después los rescatados
         if comun:
             razon = f"tienen {comun} códigos o fechas iguales" + (f" y {an[t.id].n_paginas} páginas cada uno" if an[t.id].n_paginas == an[o.id].n_paginas
                                                                   else f" ({an[o.id].n_paginas} y {an[t.id].n_paginas} páginas)")
@@ -832,6 +1019,22 @@ def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis])
         e = empatados(t) if not t.par else []
         if len(e) > 1:
             avisos.append(f"«{nombre(t)}» se parece casi igual a «{nombre(e[0][4])}» y a «{nombre(e[1][4])}»: dime de cuál es la traducción en «✏️ Corregir un documento».")
+    # lo que se parece bastante, pero no alcanza para dar por hecho que es una traducción si la persona no lo dijo: se sugiere (nunca se empareja solo)
+    for t in posibles:
+        if t.par or t.rol != "original" or numero_item(t) is None:
+            continue
+        cercanos = []
+        for o in originales:
+            if o is t or o.id in ocupados or numero_item(o) != numero_item(t):
+                continue
+            sc, comun, pag, _ev = similitud(an[o.id], an[t.id], frecuencias)
+            if sc >= SUGERIR_MIN and comun >= SUGERIR_COMUNES and pag >= SUGERIR_PAGINAS:
+                cercanos.append((sc, comun, o))
+        cercanos.sort(key=lambda c: (-c[0], nombre(c[2])))
+        if cercanos and (len(cercanos) == 1 or cercanos[0][0] - cercanos[1][0] >= MARGEN):
+            _sc, comun, o = cercanos[0]
+            avisos.append(f"«{nombre(t)}» podría ser la traducción de «{nombre(o)}» (comparten {comun} códigos o fechas y casi las mismas páginas), pero no estoy seguro: "
+                          "si lo es, márcalo como traducción en «✏️ Corregir un documento».")
 
     # --- 2) lo que la persona subió como traducción y no se pudo emparejar por el parecido: el único candidato de su ítem y, si no, el único de todo el trámite
     libres = [o for o in originales if o.id not in ocupados and necesita_traduccion(an[o.id], o) is not False]
@@ -865,9 +1068,22 @@ def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis])
 _ORDEN_EXENCION = ("carta_contador", "cedula", "tarjeta_profesional")
 
 
+def _partes_letra(letra: str) -> tuple:
+    """«1» < «2» < «10» < «A» < «B»: los números se ordenan como números («16.2» antes de «16.10»), no letra por letra."""
+    return tuple((0, int(x), "") if x.isdigit() else (1, 0, x.upper()) for x in re.findall(r"\d+|[A-Za-z]+", str(letra or "")))
+
+
 def _clave_orden(a: Asignacion, an: Analisis):
+    """Orden de los documentos dentro de un ítem: la exención primero; después el orden que puso la persona; después, como se numeran en Tree: el documento que lleva
+    solo el número del ítem («9.») va antes que los que llevan letra o subnúmero («9.1», «9.A», «9.B»); los que no traen número, al final."""
     sub = _ORDEN_EXENCION.index(a.subtipo) if a.subtipo in _ORDEN_EXENCION else 9
-    return (0 if a.clave == SIGLA_EXENCION else 1, a.orden if a.orden > 0 else 10 ** 6, sub, (0, a.letra) if a.letra else (1, ""), _norm(an.nombre))
+    if a.letra:
+        grupo, letra = 1, _partes_letra(a.letra)
+    elif getattr(getattr(an, "nombre_parseado", None), "numeral", None) is not None:
+        grupo, letra = 0, ()
+    else:
+        grupo, letra = 2, ()
+    return (0 if a.clave == SIGLA_EXENCION else 1, a.orden if a.orden > 0 else 10 ** 6, sub, grupo, letra, _norm(an.nombre))
 
 
 def docs_por_item(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis]) -> Dict[int, List[Asignacion]]:
@@ -1081,13 +1297,23 @@ def estado_tramite(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Anali
             tipos = {d.subtipo for d in ex if d.subtipo}
             if len(ex) < 3:
                 faltan_tipos = [EXENCION_TIPOS[k] for k in _ORDEN_EXENCION if k not in tipos]
+                paginas_ex = sum(an[d.id].n_paginas for d in ex)
+                # un solo PDF suele traer la carta, la cédula y la tarjeta escaneadas juntas: leyéndolo no se sabe, se avisa y el auditor mira las páginas
+                junto = (f"; ojo: {'ese archivo tiene' if len(ex) == 1 else 'esos archivos tienen'} {paginas_ex} páginas, así que quizá la cédula y la tarjeta vengan dentro: si es así, "
+                         "arma de todos modos como borrador y el auditor lo confirma") if ex and paginas_ex >= 4 else ""
                 est.faltan.append({"n": it.n, "titulo": "Exención de tarifa por microempresa",
                                    "motivo": f"se necesitan 3 documentos (carta del contador, cédula y tarjeta profesional); hay {len(ex)}" +
-                                             (f"; falta: {', '.join(faltan_tipos[:3 - len(ex)] if len(faltan_tipos) >= 3 - len(ex) else faltan_tipos)}" if len(ex) < 3 else "")})
+                                             (f"; falta: {', '.join(faltan_tipos[:3 - len(ex)] if len(faltan_tipos) >= 3 - len(ex) else faltan_tipos)}" if len(ex) < 3 else "") + junto})
                 extra = "Falta la exención de tarifa. "
         if not originales:
             ayuda = " ".join(x for x in (it.condicion, it.nota) if x)
-            est.faltan.append({"n": it.n, "titulo": it.titulo, "motivo": "no hay ningún documento" + (" (hay una traducción sin su original)" if docs else ""), "ayuda": ayuda})
+            if any(d.rol == "traduccion" for d in docs):
+                aclara = " (hay una traducción sin su original)"
+            elif docs and all(d.clave == SIGLA_EXENCION for d in docs):    # en el ítem 6 solo están los documentos de la exención
+                aclara = " (solo están los de la exención de tarifa: falta la cámara de comercio)"
+            else:
+                aclara = ""
+            est.faltan.append({"n": it.n, "titulo": it.titulo, "motivo": "no hay ningún documento" + aclara, "ayuda": ayuda})
             fila["Estado"], fila["Detalle"] = "❌ Falta", extra + "No hay ningún documento." + (f" {ayuda}" if ayuda else "")
             est.filas.append(fila)
             continue
