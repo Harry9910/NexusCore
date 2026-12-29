@@ -202,6 +202,11 @@ def _item_base(a: dict, texto: str) -> ItemAnexo:
 
 COND_RIESGO_DM = "Decreto 3275 de 2009: si el producto viene de un país de referencia (Canadá, Japón, Australia, UE o EE. UU.), el formato homologa este numeral."
 NOTA_COA = "Criterio de Tree: el COA (certificado de análisis) se pide siempre."
+SIGLA_DECL_MANUALES = "DECL MANUALES"
+TEXTO_DECL_MANUALES = ("Declaración en la que se afirme que posee manuales de operación y mantenimiento en idioma castellano y la entrega de los mismos al usuario, "
+                       "para el caso de equipos riesgo I y IIa.")
+NOTA_DECL_MANUALES = ("Declaración de manuales de operación y mantenimiento en castellano y de su entrega al usuario. Criterio de Tree: el portal la pide como documento obligatorio "
+                      "al someter un registro nuevo (PDF, máx. 10 MB). Va como carta con el membrete del cliente, lista solo para la firma del representante legal.")
 
 
 def _items_producto(e: Entrada) -> Tuple[List[ItemAnexo], List[str]]:
@@ -287,7 +292,24 @@ def _items_producto(e: Entrada) -> Tuple[List[ItemAnexo], List[str]]:
                 it.condicion = "Solo si es un dispositivo implantable (permanece más de 30 días en el cuerpo) de riesgo IIb o III."
             elif s == "PAGO":
                 it.nota = "Criterio de Tree: desde el 30-nov-2026 primero se somete y luego se paga (No. de consignación = N/A)."
+            elif s == "DECL IMPORTADOR" and not renov:
+                it.nota = NOTA_DECL_MANUALES + " En equipos biomédicos es el ítem 15 del formulario (va con folio)."
         items.append(it)
+
+    # ---- declaración de manuales: en la hoja de dispositivos médicos el formulario no la trae, pero el portal la exige al someter (riesgo I y IIa) ----
+    if fam == "DM" and not renov:
+        man = ItemAnexo(n=None, clave=SIGLA_DECL_MANUALES, titulo="Declaración de manuales de operación y mantenimiento en castellano (la exige el portal)",
+                        art="Art.18/ literal h", criterio=TEXTO_DECL_MANUALES,
+                        nota=NOTA_DECL_MANUALES + " La hoja de dispositivos médicos del formulario no la trae: va suelta («0. DECLARACION DE MANUALES»), sin folio, y no cambia los folios del formulario.")
+        if e.riesgo in ("I", "IIA"):
+            man.estado, man.aplica = OBL, True
+        elif e.riesgo:
+            man.estado, man.aplica = NA, False
+            man.condicion = "El portal la pide solo para equipos de riesgo I y IIa."
+        else:
+            man.estado, man.aplica = COND, None
+            man.condicion = "Se pide solo en riesgo I y IIa: falta elegir el riesgo."
+        items.append(man)
 
     # ---- exención de tarifa por microempresa (Ley 2069 de 2020) ----
     items.append(ItemAnexo(

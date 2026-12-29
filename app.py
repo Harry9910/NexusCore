@@ -6994,7 +6994,7 @@ else:
                     "registrar_log": registrar_log,
                 })
             except ImportError as _e_nxs:
-                st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_idioma.py, nexus_someter.py, nexus_trad.py, nexus_auditor.py y nexus_someter_ui.py "
+                st.error("Falta subir a GitHub, junto a app.py, los archivos nexus_idioma.py, nexus_someter.py, nexus_trad.py, nexus_auditor.py, nexus_espacio.py, nexus_espacio_ui.py y nexus_someter_ui.py "
                          "(y los que ya estaban: nexus_tramite.py, nexus_cvl.py, nexus_ocr.py, nexus_dossier.py, nexus_agentes.py, nexus_rostros.py y nexus_mesa_ui.py). "
                          f"Detalle: {_e_nxs}")
         elif tramite_elegido not in (OPCIONES_TRAMITE[0], OPCIONES_TRAMITE[4]):

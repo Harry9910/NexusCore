@@ -1091,6 +1091,8 @@ RECORDATORIOS_CONDICIONALES = [
     ("19", "Estudios clínicos", "Solo riesgo IIb y III."),
     ("20", "Tarjeta implantable", "Solo IIb/III implantables (permanecen ≥ 30 días en el cuerpo)."),
     ("tarifa", "Exención de tarifa por microempresa", "Solo si el titular la usa: carta del contador, fotocopia de la cédula y tarjeta profesional (3 documentos)."),
+    ("manuales", "Declaración de manuales de operación y mantenimiento en castellano", "Registro nuevo de riesgo I y IIa: el portal la exige al someter (PDF, máx. 10 MB) aunque el formulario de "
+     "dispositivos médicos no la pida; en equipos biomédicos es el ítem 15. Carta del cliente con su membrete, lista para la firma del representante legal; va suelta a SOMETER, sin folio."),
 ]
 
 
@@ -1255,4 +1257,4 @@ def render_dossier_foliado(ctx: dict):
 
     with st.expander("📌 Requisitos condicionales (revísalos aunque no apliquen)", expanded=False):
         for num, nombre, cond in RECORDATORIOS_CONDICIONALES:
-            st.markdown(f"- **{('Anexo ' + num) if num.isdigit() else 'Tarifa'} · {nombre}:** {cond}")
+            st.markdown(f"- **{('Anexo ' + num) if num.isdigit() else ('Tarifa' if num == 'tarifa' else 'Portal')} · {nombre}:** {cond}")

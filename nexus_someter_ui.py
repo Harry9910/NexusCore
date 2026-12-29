@@ -17,6 +17,10 @@ nexus_someter_ui.py — «📁 Creación de Dossier», paso a paso (Streamlit).
     registrar_log    (opcional) función (usuario, texto, cantidad) que anota lo que se hizo
 
 Nada de esto usa IA: reconocer, detectar idiomas, armar y auditar son reglas. No llena el formulario ni escribe en él (el FOLIO lo copias tú del plan de folios).
+
+Modo PC (si la app corre en un PC con acceso a las carpetas: ver nexus_espacio.modo_pc): el trámite vive en una carpeta (NEXUSCORE → Registros → cliente → año → trámite). Lo que subes
+se guarda tal cual en RECIBIDOS y se lee de ahí; DOSSIER se organiza solo con los nombres de Tree; «Armar» deja el dossier foliado y SOMETER en la carpeta, por versiones; al volver a
+abrir el trámite sigue donde lo dejaste. En línea (la nube) nada de esto aplica y todo funciona como antes.
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ VERSION = "1.0"
 import hashlib
 import io
 import re
+import time
 import zipfile
 from typing import Dict, List, Optional, Tuple
 
@@ -34,6 +39,8 @@ import streamlit as st
 import nexus_agentes as na
 import nexus_auditor as nau
 import nexus_cvl as ncv
+import nexus_espacio as ne
+import nexus_espacio_ui as nue
 import nexus_idioma as ni
 import nexus_mesa_ui as mui
 import nexus_someter as ns
@@ -77,7 +84,8 @@ def _S() -> dict:
         S = ss["nsui"] = {}
     for k, v in (("archivos", {}), ("an", {}), ("asigs", []), ("form_xlsx", None), ("form_pdf", None), ("up_n", 0), ("tr_n", 0), ("g", {}), ("textos", {}), ("firma", {}),
                  ("zip1", {}), ("someter", None), ("zip_full", b""), ("zip_someter", b""), ("auditoria", None), ("aud_n", 0), ("aud_imagenes", {}), ("aud_armada", False),
-                 ("corrida_armador", ""), ("corrida_auditor", ""), ("png", {}), ("corridas_trad", []), ("res_trad", {})):
+                 ("corrida_armador", ""), ("corrida_auditor", ""), ("png", {}), ("corridas_trad", []), ("res_trad", {}), ("firma_form", {}), ("veredictos_guardados", {}),
+                 ("veredictos_vivos", {}), ("_form_subido", {}), ("firma_manuales", {})):
         S.setdefault(k, v)
     return S
 
@@ -153,6 +161,11 @@ def _veredictos(S: dict) -> Dict[str, str]:
                 for i in por_contenido[h]:
                     if PESO_VEREDICTO.get(ver, 0) > PESO_VEREDICTO.get(res.get(i, ""), 0):
                         res[i] = ver
+    if S.get("_carpeta"):                                               # modo PC: lo que dijeron antes (en otra sesión) sigue valiendo para el mismo contenido
+        S["veredictos_vivos"] = dict(res)
+        for i, v in (S.get("veredictos_guardados") or {}).items():
+            if i in S["an"] and i not in res:
+                res[i] = v
     return res
 
 
@@ -212,6 +225,8 @@ def _opciones_item(plan: "nt.Plan") -> List[Tuple[str, str, str]]:
             for k in ("carta_contador", "cedula", "tarjeta_profesional"):
                 ops.append((f"{it.n}. Exención de tarifa — {ns.EXENCION_TIPOS[k]}", ns.SIGLA_EXENCION, k))
     ops.append(("0. Cesión de tarifa (va tal cual a SOMETER)", ns.SIGLA_CESION, ""))
+    if any(it.clave == ns.SIGLA_MANUALES for it in plan.anexos):
+        ops.append(("0. Declaración de manuales (suelta: la pide el portal; va tal cual a SOMETER)", ns.SIGLA_MANUALES, ""))
     return ops
 
 
@@ -275,29 +290,147 @@ def _es_excel_del_formulario(nombre: str) -> bool:
     return any(k in n for k in ("FORMULARIO", "FM007", "FORMATO", "RSN"))
 
 
+def _fijar_formulario(S: dict, tipo: str, nombre: str, datos: bytes, rel: Optional[str] = None) -> Tuple[str, bytes]:
+    """El formulario como (nombre, contenido) para la pantalla. En el modo PC además queda en la carpeta del trámite: el que se sube, tal cual en RECIBIDOS y con una copia de
+    trabajo en DOSSIER (que la persona puede editar en Excel: la pantalla la vuelve a leer)."""
+    c = S.get("_carpeta")
+    if not c:
+        return (nombre, datos)
+    producto = str(st.session_state.get("nsui_w_producto", S["g"].get("producto", "")) or "").strip()
+    ne.fijar_formulario(c["tramite"], c["estado"], tipo, nombre, datos, rel=rel, producto=producto)
+    S["_form_vistos"][tipo] = ne.firma_formulario(c["tramite"], c["estado"], tipo)
+    return ne.leer_formulario(c["tramite"], c["estado"], tipo) or (nombre, datos)
+
+
+def _subir_formulario(S: dict, tipo: str, f) -> None:
+    """El Excel o el PDF del formulario que la persona subió en el cargador. En el modo PC solo se guarda una vez (el cargador conserva el archivo en cada vuelta)."""
+    clave = "form_xlsx" if tipo == "xlsx" else "form_pdf"
+    datos = f.getvalue()
+    if not S.get("_carpeta"):
+        S[clave] = (f.name, datos)
+        return
+    sello = (f.name, ns.hash_corto(datos))
+    if S["_form_subido"].get(tipo) != sello:
+        S["_form_subido"][tipo] = sello
+        S[clave] = _fijar_formulario(S, tipo, f.name, datos)
+        S["auditoria"] = None
+
+
 def _incorporar(S: dict, plan: "nt.Plan", subidos, como: str) -> List[str]:
     """Lee los archivos nuevos y los suma al trámite. `como`: «documento» o «traduccion». Devuelve los avisos para la persona.
-    Los ZIP (la carpeta DOSSIER) se abren y se toman sus documentos sueltos."""
+    Los ZIP (la carpeta DOSSIER) se abren y se toman sus documentos sueltos. En el modo PC lo subido se guarda tal cual en RECIBIDOS y se lee de ahí."""
+    if S.get("_carpeta"):
+        return _incorporar_en_carpeta(S, plan, subidos, como)
     avisos: List[str] = []
-    entradas: List[Tuple[str, bytes]] = []
+    entradas: List[Tuple[str, bytes, Optional[str], str]] = []
     for f in subidos:
         if _extension(f.name) == "zip":
-            entradas.extend(_archivos_de_zip(f.name, f.getvalue(), avisos))
+            entradas.extend((n, d, None, como) for n, d in _archivos_de_zip(f.name, f.getvalue(), avisos))
         else:
-            entradas.append((f.name, f.getvalue()))
-    excels = [(n, d) for n, d in entradas if _extension(n) in ns.EXT_EXCEL]
+            entradas.append((f.name, f.getvalue(), None, como))
+    _procesar(S, plan, entradas, avisos)
+    return avisos
+
+
+def _incorporar_en_carpeta(S: dict, plan: "nt.Plan", subidos, como: str) -> List[str]:
+    """Modo PC: lo que se sube se guarda tal cual en RECIBIDOS (las traducciones, en RECIBIDOS/TRADUCCIONES) y se lee igual que lo que la persona deja a mano en la carpeta."""
+    c = S["_carpeta"]
+    avisos: List[str] = []
+    sub = ne.SUB_TRADUCCIONES if como == "traduccion" else ""
+    for f in subidos:
+        try:
+            ne.guardar_subido(c["tramite"], c["estado"], f.name, f.getvalue(), sub=sub, avisos=avisos)
+        except OSError as ex:
+            avisos.append(f"No pude guardar «{f.name}» en la carpeta del trámite ({ex}). ¿Está llena, protegida o sin conexión?")
+    return avisos + _leer_lo_nuevo(S, plan)
+
+
+def _leer_lo_nuevo(S: dict, plan: "nt.Plan") -> List[str]:
+    """Modo PC: lee lo que haya nuevo o cambiado en la carpeta del trámite (RECIBIDOS y lo suelto en DOSSIER). Los ZIP se abren en una subcarpeta de RECIBIDOS."""
+    c = S["_carpeta"]
+    t, estado = c["tramite"], c["estado"]
+    avisos: List[str] = []
+    nuevos = ne.detectar_nuevos(t, estado)
+    zips = [x for x in nuevos if x["zip"]]
+    for x in zips:
+        ne.expandir_zip(t, estado, x["rel"], avisos)
+    if zips:
+        nuevos = ne.detectar_nuevos(t, estado)
+    nuevos = [x for x in nuevos if not x["zip"]]
+    previas: Dict[str, Optional["ns.Asignacion"]] = {}
+    for x in nuevos:                                                    # uno que ya estaba y cambió de contenido: sale el anterior y se lee el nuevo
+        viejo = (estado["recibidos"].get(x["rel"]) or {}).get("id") if x["cambio"] else ""
+        if viejo and viejo in S["an"]:
+            previas[x["rel"]] = next((a for a in S["asigs"] if a.id == viejo), None)
+            _quitar(S, viejo)
+            avisos.append(f"«{x['nombre']}» cambió en la carpeta: lo leí otra vez (su revisión se borra).")
+    entradas: List[Tuple[str, bytes, Optional[str], str]] = []
+    for x in nuevos:
+        try:
+            datos = ne.leer_archivo(t, x["rel"])
+        except (OSError, ne.ErrorEspacio) as ex:
+            avisos.append(f"No pude leer «{x['nombre']}» ({ex}). ¿Está abierto en otro programa? Cuando lo cierres, busca de nuevo.")
+            continue
+        entradas.append((x["nombre"], datos, x["rel"], "traduccion" if ne.es_traduccion_subida(x["rel"]) else "documento"))
+    if entradas:
+        _procesar(S, plan, entradas, avisos)
+    for rel, previa in previas.items():                                # si la persona había corregido a mano a qué ítem iba, se conserva
+        nuevo_id = (estado["recibidos"].get(rel) or {}).get("id")
+        a = next((x for x in S["asigs"] if x.id == nuevo_id), None)
+        if a is not None and previa is not None and previa.origen == "manual":
+            for k in ("clave", "subtipo", "letra", "base", "rol", "rol_manual", "idioma", "bilingue", "no_traducir", "incluir"):
+                setattr(a, k, getattr(previa, k))
+            a.origen, a.confianza, a.razon = previa.origen, previa.confianza, previa.razon
+    S["_nuevos"] = []
+    c["escaneo"] = time.time()
+    return avisos
+
+
+def _restaurar(S: dict, plan: "nt.Plan", rel: str) -> List[str]:
+    """Modo PC: vuelve a incluir un documento que se había quitado (su archivo sigue en RECIBIDOS)."""
+    c = S["_carpeta"]
+    reg = c["estado"]["recibidos"][rel]
+    d = c["analisis"].get(reg.get("id"))
+    if not d:                                                           # no quedó guardado lo que se leyó: se lee otra vez como si fuera nuevo
+        c["estado"]["recibidos"].pop(rel, None)
+        return _leer_lo_nuevo(S, plan)
+    id_ = S["archivos"].restaurar(rel)
+    an = ne.analisis_de_dict(d)
+    S["an"][id_] = an
+    S["asigs"].append(ns.nueva_asignacion(an, ns.reconocer(an, plan)))
+    _actualizar(S, plan)
+    return [f"«{an.nombre}» volvió al trámite."]
+
+
+def _procesar(S: dict, plan: "nt.Plan", entradas, avisos: List[str]) -> None:
+    """Lee los archivos y los suma al trámite. `entradas`: [(nombre, contenido, ruta dentro de la carpeta del trámite o None, «documento» | «traduccion»)]."""
+    c = S.get("_carpeta")
+    excels = [x for x in entradas if _extension(x[0]) in ns.EXT_EXCEL]
     if excels:
         del_formulario = [x for x in excels if _es_excel_del_formulario(x[0])] or (excels if len(excels) == 1 else [])
         if del_formulario:
-            S["form_xlsx"] = del_formulario[0]
+            S["form_xlsx"] = _fijar_formulario(S, "xlsx", del_formulario[0][0], del_formulario[0][1], del_formulario[0][2])
             avisos.append(f"«{del_formulario[0][0]}» quedó como el Excel del formulario (no va a ningún ítem).")
-        otros = [n for n, _ in excels if not del_formulario or n != del_formulario[0][0]]
+        otros = [x for x in excels if not del_formulario or x[0] != del_formulario[0][0]]
         if otros:
-            avisos.append("Dejé fuera estos Excel (no parecen el formulario): " + ", ".join(f"«{n}»" for n in otros) + ". Si alguno es el formulario, súbelo en «📄 Formulario único».")
-    nuevos, avisos_repetidos = ns.separar_repetidos([(n, d) for n, d in entradas if _extension(n) not in ns.EXT_EXCEL],
-                                                    [(S["an"][i].nombre, S["archivos"][i]) for i in S["an"] if i in S["archivos"]])
+            avisos.append("Dejé fuera estos Excel (no parecen el formulario): " + ", ".join(f"«{x[0]}»" for x in otros) + ". Si alguno es el formulario, súbelo en «📄 Formulario único».")
+            if c:                                                       # visto: no se vuelve a avisar de él cada vez
+                for nombre_o, datos_o, rel_o, _ in otros:
+                    if rel_o:
+                        ne.anotar_sin_id(c["estado"], rel_o, c["tramite"].abs(rel_o), "Excel que no es el formulario", ns.hash_corto(datos_o))
+    docs = [x for x in entradas if _extension(x[0]) not in ns.EXT_EXCEL]
+    admitidos, avisos_repetidos = ns.separar_repetidos([(x[0], x[1]) for x in docs], [(S["an"][i].nombre, ns.id_base(i)) for i in S["an"]])
     avisos.extend(avisos_repetidos)
-    nuevos, avisos_pdf = ns.normalizar_pdfs(nuevos)
+    entran = []                                                         # los que entran, con de dónde vienen (los repetidos se anotan en la carpeta para no avisar otra vez)
+    k = 0
+    for x in docs:
+        if k < len(admitidos) and admitidos[k][0] == x[0] and admitidos[k][1] is x[1]:
+            entran.append(x)
+            k += 1
+        elif c and x[2]:
+            ne.anotar_sin_id(c["estado"], x[2], c["tramite"].abs(x[2]), "repetido", ns.hash_corto(x[1]))
+    crudos = [x[1] for x in entran]
+    nuevos, avisos_pdf = ns.normalizar_pdfs([(x[0], x[1]) for x in entran])
     avisos.extend(avisos_pdf)
     if nuevos:
         barra = st.progress(0.0, text="Leyendo los documentos…")
@@ -308,18 +441,24 @@ def _incorporar(S: dict, plan: "nt.Plan", subidos, como: str) -> List[str]:
         with st.spinner("Leyendo los documentos (los escaneados se pasan por OCR para saber qué dicen)…"):
             analisis = ns.analizar_archivos(nuevos, usar_ocr=True, progreso=avance, ids_usados=set(S["an"]))
         barra.empty()
-        for (nombre, datos), an in zip(nuevos, analisis):
+        for (nombre, datos), an, x, crudo in zip(nuevos, analisis, entran, crudos):
+            rel, como_ = x[2], x[3]
             if an.error:
                 avisos.append(f"«{nombre}» no se pudo leer: {an.error}")
+                if c and rel:
+                    ne.anotar_sin_id(c["estado"], rel, c["tramite"].abs(rel), f"no se pudo leer: {an.error}", ns.hash_corto(crudo))
                 continue
             a = ns.nueva_asignacion(an, ns.reconocer(an, plan))
-            if como == "traduccion":
+            if como_ == "traduccion":
                 a.rol, a.rol_manual = "traduccion", True
             elif a.clave == "FORMULARIO" and an.ext in ns.EXT_PDF:
-                S["form_pdf"] = (nombre, datos)
+                S["form_pdf"] = _fijar_formulario(S, "pdf", nombre, datos, rel)
                 avisos.append(f"«{nombre}» quedó como el formulario firmado (PDF): va como ítem 1 de SOMETER.")
                 continue
-            S["archivos"][an.id] = datos
+            if c:
+                S["archivos"].agregar(an.id, nombre, datos, crudo=crudo, rel=rel)
+            else:
+                S["archivos"][an.id] = datos
             S["an"][an.id] = an
             S["asigs"].append(a)
             if a.conflicto:
@@ -329,13 +468,12 @@ def _incorporar(S: dict, plan: "nt.Plan", subidos, como: str) -> List[str]:
             elif not a.clave:
                 avisos.append(f"«{nombre}»: no pude saber a qué ítem pertenece. Asígnalo en «✏️ Corregir un documento».")
     _actualizar(S, plan)
-    return avisos
 
 
 def _quitar(S: dict, id_: str):
     S["asigs"] = [a for a in S["asigs"] if a.id != id_]
     S["an"].pop(id_, None)
-    S["archivos"].pop(id_, None)
+    S["archivos"].pop(id_, None)                                         # en el modo PC solo lo marca como quitado: el archivo sigue en RECIBIDOS
     S["textos"].pop(id_, None)
     S["firma"].pop(id_, None)
     for a in S["asigs"]:                                                  # una traducción cuyo original se quitó queda sin par
@@ -409,13 +547,123 @@ def _cb_marcar_todos(veredictos: Dict[str, str]):
             a.revisado = True
 
 
+def _panel_nuevos(S: dict, plan: "nt.Plan") -> None:
+    """Modo PC: avisa si hay archivos nuevos (o que cambiaron) en la carpeta del trámite y los lee cuando la persona lo pide."""
+    nue.buscar_nuevos(S)
+    nuevos = S.get("_nuevos") or []
+    if not nuevos:
+        if nue.una_vez(S, "_buscado", False):
+            st.success("No hay archivos nuevos: todo lo que hay en la carpeta ya lo leí.")
+        return
+    nombres = ", ".join(f"«{x['nombre']}»" for x in nuevos[:8]) + (f" y {len(nuevos) - 8} más" if len(nuevos) > 8 else "")
+    cambiaron = sum(1 for x in nuevos if x["cambio"])
+    st.info(f"📥 Hay **{len(nuevos)}** archivo(s) en la carpeta del trámite que todavía no leí" + (f" ({cambiaron} cambiaron de contenido)" if cambiaron else "") + f": {nombres}.")
+    if st.button("📥 Leer lo nuevo", type="primary", key="nsui_btn_leer_nuevo", use_container_width=True):
+        try:
+            S["avisos_doc"] = _leer_lo_nuevo(S, plan)
+        except Exception as e:                                           # noqa: BLE001
+            S["avisos_doc"] = [f"No pude leer algún archivo ({type(e).__name__}: {e}). Inténtalo de nuevo."]
+        S["_buscado"] = False
+        st.rerun()
+
+
+def _panel_quitados(S: dict, plan: "nt.Plan") -> None:
+    """Modo PC: los documentos que se quitaron del trámite siguen en RECIBIDOS; aquí se pueden volver a incluir."""
+    quitados = ne.retirados(S["_carpeta"]["estado"])
+    if not quitados:
+        return
+    with st.expander(f"🗃️ Quitados del trámite ({len(quitados)})", expanded=False):
+        st.caption("Quitar un documento no borra su archivo: sigue en RECIBIDOS. Su copia en DOSSIER pasa a BORRADORES.")
+        for i, (rel, nombre) in enumerate(quitados):
+            c1, c2 = st.columns([4, 1])
+            c1.markdown(f"«{_md(nombre)}»")
+            if c2.button("Volver a incluir", key=f"nsui_rest_{i}", use_container_width=True):
+                S["avisos_doc"] = _restaurar(S, plan, rel)
+                st.rerun()
+
+
+def _docs_manuales(S: dict) -> List["ns.Asignacion"]:
+    return [a for a in S["asigs"] if a.incluir and a.clave == ns.SIGLA_MANUALES and a.id in S["an"]]
+
+
+def _sello_manuales(S: dict) -> str:
+    """Identifica lo que se confirmó: si cambia el PDF de la declaración (otro archivo, otro contenido), la confirmación ya no vale."""
+    return hashlib.sha256("|".join(sorted(a.id for a in _docs_manuales(S))).encode("utf-8")).hexdigest()[:16]
+
+
+def _panel_manuales(ctx: dict, S: dict, plan: "nt.Plan") -> None:
+    """La declaración de manuales de operación y mantenimiento en castellano: el portal la exige al someter un registro nuevo de riesgo I y IIa, aunque el formulario de
+    dispositivos médicos no la pida. La prepara Tree con el membrete del cliente y la firma el representante legal; va suelta a SOMETER, sin folio."""
+    it = next((i for i in plan.anexos if i.clave == ns.SIGLA_MANUALES), None)
+    if it is None:
+        return
+    docs = _docs_manuales(S)
+    pide = it.estado == nt.OBL or (it.estado == nt.COND and it.aplica is not False)
+    if not pide and not docs:
+        return
+    marca = "✅" if docs else ("❌" if it.aplica else "❓")
+    with st.expander(f"{marca} Declaración de manuales de operación y mantenimiento (la pide el portal al someter)", expanded=bool(pide and not docs)):
+        st.caption(it.nota)
+        if it.condicion:
+            st.caption(it.condicion)
+        if not docs:
+            st.warning("Todavía no está. Cuando la tengas (la carta del cliente con su membrete, para la firma del representante legal), súbela arriba con los demás documentos: "
+                       "la reconozco por lo que dice y la dejo suelta en SOMETER.")
+            return
+        for a in docs:
+            st.markdown(f"- «{_md(S['an'][a.id].nombre)}» → se guarda en DOSSIER como «{_md(ns.nombres_dossier(plan, S['asigs'], S['an']).get(a.id, ''))}»")
+        if len(docs) > 1:
+            st.warning("Hay más de una declaración: a SOMETER solo debe ir la firmada. Quita la que no vaya en «✏️ Corregir un documento».")
+        h = _sello_manuales(S)
+        reg = S.get("firma_manuales") or {}
+        actual = bool(reg.get("ok") and reg.get("hash") == h)
+        conf = st.checkbox("Miré el PDF: lleva la firma del representante legal", value=actual, key=f"nsui_firma_manuales_{h}")
+        if conf != actual:
+            S["firma_manuales"] = {"ok": bool(conf), "quien": ctx.get("usuario", "") if conf else "", "hash": h}
+            S["auditoria"] = None
+            st.rerun()
+        if not actual:
+            st.caption("Sin esa confirmación el auditor deja la declaración «por revisar»: la firma es un dibujo y no se comprueba por el texto.")
+
+
+def _confirmar_firmas_formulario(ctx: dict, S: dict) -> None:
+    """La persona mira el PDF del formulario y confirma que lleva las firmas (las firmas son un dibujo: no se pueden comprobar por el texto)."""
+    f = S["form_pdf"]
+    h = ns.hash_corto(f[1])
+    reg = S["firma_form"]
+    actual = bool(reg.get("ok") and reg.get("hash") == h)
+    if st.checkbox("👁️ Ver la última hoja del PDF (ahí van las firmas)", key="nsui_ver_firmas_form"):
+        try:
+            from pypdf import PdfReader
+            n = len(PdfReader(io.BytesIO(f[1]), strict=False).pages)
+        except Exception:                                                # noqa: BLE001
+            n = 1
+        png = _png_pagina(S, f[1], max(n, 1), f"formulario|{h}")
+        if png:
+            st.image(png, caption=f"{f[0]} — página {max(n, 1)}", use_container_width=True)
+        else:
+            st.caption("No pude dibujar la hoja: ábrela en el PDF.")
+    conf = st.checkbox("Miré el PDF: lleva las firmas del director técnico y del representante legal o apoderado", value=actual, key=f"nsui_firma_form_{h}")
+    if conf != actual:
+        S["firma_form"] = {"ok": bool(conf), "quien": ctx.get("usuario", "") if conf else "", "hash": h}
+        S["auditoria"] = None
+        st.rerun()
+
+
 def _paso_documentos(ctx: dict, S: dict, plan: "nt.Plan"):
     ss = st.session_state
+    pc = bool(S.get("_carpeta"))
     st.markdown("<p style='color:#475569'>Sube <b>todo lo que tengas del trámite</b> (PDF o fotos; también escaneados). El Armador reconoce a qué ítem pertenece cada uno por el número "
                 "con que empieza su nombre («4. CVL …») o por lo que dice adentro, detecta el idioma y te deja corregir lo que no tenga claro. "
-                "El Excel del formulario también puede ir aquí, y si ya tienes la carpeta DOSSIER, súbela en un .zip.</p>", unsafe_allow_html=True)
-    for av in S.pop("avisos_doc", []) or []:
-        st.warning(av)
+                "El Excel del formulario también puede ir aquí, y si ya tienes la carpeta DOSSIER, súbela en un .zip."
+                + (" <b>Lo que subes se guarda tal cual en la carpeta RECIBIDOS del trámite</b>; también puedes dejar los archivos allí a mano y pulsar «Leer lo nuevo».</p>" if pc else "</p>"),
+                unsafe_allow_html=True)
+    with st.container():                                                # cada grupo de avisos va en su propio bloque: si hoy hay tres y mañana ninguno, los desplegables de abajo no se cierran solos
+        for av in nue.una_vez(S, "avisos_doc", []) or []:
+            st.warning(av)
+    if pc:
+        with st.container():
+            _panel_nuevos(S, plan)
     subidos = st.file_uploader("Documentos del trámite", type=["pdf", "jpg", "jpeg", "png", "xlsx", "xlsm", "zip"], accept_multiple_files=True, key=f"nsui_up_{S['up_n']}",
                                help="También puedes subir la carpeta DOSSIER entera en un .zip (por ejemplo, la que bajaste de aquí): se toman los documentos sueltos y se saltan SOMETER, BORRADORES y VARIOS.")
     if subidos:
@@ -427,21 +675,33 @@ def _paso_documentos(ctx: dict, S: dict, plan: "nt.Plan"):
         st.rerun()
 
     with st.expander("📄 Formulario único (ASS-RSA-FM007): el Excel para el DOSSIER y el PDF firmado para SOMETER", expanded=False):
-        st.caption("No lo modifico: el Excel se copia tal cual a la carpeta y el PDF va como ítem 1 de SOMETER. El FOLIO y la firma los pones tú.")
+        if pc:
+            st.caption("No lo modifico. El Excel queda en la carpeta del trámite (DOSSIER) y lo vuelvo a leer cada vez: puedes abrirlo en Excel, llenar el FOLIO y guardar. "
+                       "Si subes otro, el que había pasa a BORRADORES. El PDF va como ítem 1 de SOMETER. El FOLIO y la firma los pones tú.")
+        else:
+            st.caption("No lo modifico: el Excel se copia tal cual a la carpeta y el PDF va como ítem 1 de SOMETER. El FOLIO y la firma los pones tú.")
         f1, f2 = st.columns(2)
         with f1:
             x = st.file_uploader("Excel del formulario", type=["xlsx", "xlsm"], key="nsui_fx")
             if x is not None:
-                S["form_xlsx"] = (x.name, x.getvalue())
+                _subir_formulario(S, "xlsx", x)
             st.caption(f"✅ {S['form_xlsx'][0]}" if S["form_xlsx"] else "Sin Excel todavía.")
         with f2:
             p = st.file_uploader("PDF del formulario (firmado)", type=["pdf"], key="nsui_fp")
             if p is not None:
-                S["form_pdf"] = (p.name, p.getvalue())
+                _subir_formulario(S, "pdf", p)
             st.caption(f"✅ {S['form_pdf'][0]}" if S["form_pdf"] else "Sin PDF todavía (sin él los folios no cuentan las páginas del formulario).")
+        if S["form_pdf"]:
+            _confirmar_firmas_formulario(ctx, S)
+
+    with st.container():
+        _panel_manuales(ctx, S, plan)
 
     _actualizar(S, plan)
     veredictos = _veredictos(S)
+    if pc:
+        with st.container():
+            _panel_quitados(S, plan)
     if not S["asigs"]:
         st.info("👆 Sube los documentos para empezar.")
         return
@@ -450,20 +710,23 @@ def _paso_documentos(ctx: dict, S: dict, plan: "nt.Plan"):
     st.caption("«Revisión» sale de lo que dijeron los agentes de documento en la 🗂️ Mesa de trámite (si subes allí el mismo archivo) o de lo que marques aquí. "
                "«Cómo lo reconocí»: por el número del nombre o por palabras del contenido, con su confianza. Qué es traducción de qué lo decide el contenido "
                "(idioma, fechas, números y códigos que se conservan, páginas), nunca el nombre del archivo.")
-    for av in S.get("avisos_par") or []:
-        st.info(av)
+    with st.container():
+        for av in S.get("avisos_par") or []:
+            st.info(av)
 
     # ---- revisión
     sin_marcar = [a for a in S["asigs"] if a.incluir and a.rol != "traduccion" and ns.veredicto_de(a, veredictos) not in (ncv.SIRVE, ncv.NO_SIRVE)]
+    marcar = st.container()
     if sin_marcar:
-        with st.expander(f"✅ Marcar como revisados ({len(sin_marcar)} sin revisar)", expanded=False):
-            st.caption("Revisados quiere decir que ya los miraste (con los agentes de la Mesa o a mano) y sirven. Un «NO SIRVE» de la Mesa no se tapa con esta marca.")
-            validos = [a.id for a in sin_marcar]
-            ss["nsui_marcar"] = [i for i in (ss.get("nsui_marcar") or []) if i in validos]
-            st.multiselect("Documentos", validos, format_func=lambda i: S["an"][i].nombre, key="nsui_marcar")
-            b1, b2 = st.columns(2)
-            b1.button("✅ Marcar los elegidos", key="nsui_btn_marcar", on_click=_cb_marcar, args=("nsui_marcar",), use_container_width=True)
-            b2.button("✅ Marcar todos como revisados", key="nsui_btn_marcar_todos", on_click=_cb_marcar_todos, args=(veredictos,), use_container_width=True)
+        with marcar:
+            with st.expander(f"✅ Marcar como revisados ({len(sin_marcar)} sin revisar)", expanded=False):
+                st.caption("Revisados quiere decir que ya los miraste (con los agentes de la Mesa o a mano) y sirven. Un «NO SIRVE» de la Mesa no se tapa con esta marca.")
+                validos = [a.id for a in sin_marcar]
+                ss["nsui_marcar"] = [i for i in (ss.get("nsui_marcar") or []) if i in validos]
+                st.multiselect("Documentos", validos, format_func=lambda i: S["an"][i].nombre, key="nsui_marcar")
+                b1, b2 = st.columns(2)
+                b1.button("✅ Marcar los elegidos", key="nsui_btn_marcar", on_click=_cb_marcar, args=("nsui_marcar",), use_container_width=True)
+                b2.button("✅ Marcar todos como revisados", key="nsui_btn_marcar_todos", on_click=_cb_marcar_todos, args=(veredictos,), use_container_width=True)
 
     # ---- corregir uno
     with st.expander("✏️ Corregir un documento (ítem, idioma, si es traducción…)", expanded=False):
@@ -553,6 +816,41 @@ def _banner_estado(est: "ns.Estado", S: dict, prob: Optional[List[Tuple[str, str
     _banner(clase, icono, est.titulo, detalle)
 
 
+def _estado_en_carpeta(S: dict, plan: "nt.Plan", est: "ns.Estado", veredictos: Dict[str, str]) -> None:
+    """Modo PC: la carpeta DOSSIER es la del trámite; no hace falta bajarla en un ZIP."""
+    t = S["_carpeta"]["tramite"]
+    st.markdown("##### 📁 La carpeta DOSSIER del trámite")
+    st.caption("Está en la carpeta del trámite: cada documento con su nombre de Tree («4. CVL … EN.pdf») y las subcarpetas SOMETER, BORRADORES y VARIOS. Se organiza sola cuando "
+               "cambias algo (se apaga arriba); lo que pongas tú a mano en DOSSIER no se renombra ni se mueve, y lo que ya no va pasa a BORRADORES, nunca a la papelera.")
+    st.code(str(t.dossier), language=None)
+    st.download_button("📥 Estado del trámite (Excel)", data=ns.estado_a_excel(plan, est, S["asigs"], S["an"], veredictos), file_name="Estado del tramite.xlsx", mime=XLSX_MIME,
+                       key="nsui_dl_estado")
+
+
+def _zip_dossier_en_linea(S: dict, plan: "nt.Plan", est: "ns.Estado", veredictos: Dict[str, str], producto: str) -> None:
+    st.markdown("##### 📦 La carpeta DOSSIER (ZIP)")
+    st.caption("Es la carpeta DOSSIER como la arma Tree: cada documento con su nombre («4. CVL … EN.pdf») y las subcarpetas SOMETER, BORRADORES y VARIOS. "
+               "Descomprímela dentro de la carpeta del trámite y solo queda agregar lo que falte. Se puede bajar en cualquier momento, también con pendientes.")
+    sig = _firma_estado(S, f"z1|{producto}|{plan.hoja}")
+    z = S["zip1"]
+    c1, c2 = st.columns(2)
+    if c1.button("📦 Preparar la carpeta DOSSIER (ZIP)", type="primary", use_container_width=True, key="nsui_btn_zip1",
+                 help="Junta los documentos que ya subiste con los nombres de Tree. Se arma al pulsar, no en cada cambio, para no gastar memoria."):
+        with st.spinner("Armando la carpeta…"):
+            datos_zip, avisos_zip = ns.zip_dossier(plan, S["asigs"], S["an"], S["archivos"], S["form_xlsx"], S["form_pdf"], producto=producto)
+        z = S["zip1"] = {"sig": sig, "datos": datos_zip, "avisos": avisos_zip, "producto": producto}
+    c2.download_button("📥 Estado del trámite (Excel)", data=ns.estado_a_excel(plan, est, S["asigs"], S["an"], veredictos), file_name="Estado del tramite.xlsx", mime=XLSX_MIME,
+                       use_container_width=True, key="nsui_dl_estado")
+    if z.get("datos"):
+        for av in z["avisos"]:
+            st.warning(av)
+        if z["sig"] != sig:
+            st.warning("Cambiaste algo después de preparar esta carpeta: vuelve a pulsar «Preparar» para que lleve lo último.")
+        nombre_z = re.sub(r"[^A-Za-z0-9 ._-]+", "", z.get("producto") or "").strip()
+        st.download_button("📥 Descargar la carpeta DOSSIER (.zip)", data=z["datos"], file_name=f"DOSSIER{(' ' + nombre_z) if nombre_z else ''}.zip", mime=ZIP_MIME,
+                           use_container_width=True, key="nsui_dl_zip1")
+
+
 def _paso_estado(ctx: dict, S: dict, plan: "nt.Plan", est: "ns.Estado", veredictos: Dict[str, str], datos: dict):
     if not S["asigs"]:
         st.info("Todavía no hay documentos: súbelos en el paso ②.")
@@ -580,34 +878,17 @@ def _paso_estado(ctx: dict, S: dict, plan: "nt.Plan", est: "ns.Estado", veredict
                     if f.get("ayuda"):
                         st.caption("↳ " + _md(f["ayuda"]))
     producto = (datos.get("producto") or "").strip()
-    st.markdown("##### 📦 La carpeta DOSSIER (ZIP)")
-    st.caption("Es la carpeta DOSSIER como la arma Tree: cada documento con su nombre («4. CVL … EN.pdf») y las subcarpetas SOMETER, BORRADORES y VARIOS. "
-               "Descomprímela dentro de la carpeta del trámite y solo queda agregar lo que falte. Se puede bajar en cualquier momento, también con pendientes.")
-    sig = _firma_estado(S, f"z1|{producto}|{plan.hoja}")
-    z = S["zip1"]
-    c1, c2 = st.columns(2)
-    if c1.button("📦 Preparar la carpeta DOSSIER (ZIP)", type="primary", use_container_width=True, key="nsui_btn_zip1",
-                 help="Junta los documentos que ya subiste con los nombres de Tree. Se arma al pulsar, no en cada cambio, para no gastar memoria."):
-        with st.spinner("Armando la carpeta…"):
-            datos_zip, avisos_zip = ns.zip_dossier(plan, S["asigs"], S["an"], S["archivos"], S["form_xlsx"], S["form_pdf"], producto=producto)
-        z = S["zip1"] = {"sig": sig, "datos": datos_zip, "avisos": avisos_zip, "producto": producto}
-    c2.download_button("📥 Estado del trámite (Excel)", data=ns.estado_a_excel(plan, est, S["asigs"], S["an"], veredictos), file_name="Estado del tramite.xlsx", mime=XLSX_MIME,
-                       use_container_width=True, key="nsui_dl_estado")
-    if z.get("datos"):
-        for av in z["avisos"]:
-            st.warning(av)
-        if z["sig"] != sig:
-            st.warning("Cambiaste algo después de preparar esta carpeta: vuelve a pulsar «Preparar» para que lleve lo último.")
-        nombre_z = re.sub(r"[^A-Za-z0-9 ._-]+", "", z.get("producto") or "").strip()
-        st.download_button("📥 Descargar la carpeta DOSSIER (.zip)", data=z["datos"], file_name=f"DOSSIER{(' ' + nombre_z) if nombre_z else ''}.zip", mime=ZIP_MIME,
-                           use_container_width=True, key="nsui_dl_zip1")
+    if S.get("_carpeta"):
+        _estado_en_carpeta(S, plan, est, veredictos)
+    else:
+        _zip_dossier_en_linea(S, plan, est, veredictos, producto)
     st.caption("El formulario no se toca: su Excel se copia tal cual y el FOLIO lo llenas tú con el «Plan de folios» que sale en el paso ⑤.")
     try:
         import nexus_ui
         with st.expander("📌 Requisitos condicionales (revísalos aunque no apliquen)", expanded=False):
             con_numero = plan.entrada.tramite in (1, 2)                     # los números de la lista son los del formulario de dispositivos médicos; el de equipos biomédicos numera distinto
             for num, nombre, cond in nexus_ui.RECORDATORIOS_CONDICIONALES:
-                etiqueta = "Tarifa · " if num == "tarifa" else (f"Ítem {num} · " if con_numero and num.isdigit() else "")
+                etiqueta = "Tarifa · " if num == "tarifa" else "Portal · " if num == "manuales" else (f"Ítem {num} · " if con_numero and num.isdigit() else "")
                 st.markdown(f"- **{etiqueta}{nombre}:** {cond}")
     except Exception:                                                    # noqa: BLE001
         pass
@@ -701,8 +982,9 @@ def _paso_traducciones(ctx: dict, S: dict, plan: "nt.Plan", est: "ns.Estado"):
             S["avisos_tr"] = [f"No pude leer alguna traducción ({type(e).__name__}: {e}). Súbelas de nuevo, de a una."]
         S["tr_n"] += 1
         st.rerun()
-    for av in S.pop("avisos_tr", []) or []:
-        st.warning(av)
+    with st.container():
+        for av in nue.una_vez(S, "avisos_tr", []) or []:
+            st.warning(av)
     trads = [a for a in S["asigs"] if a.rol == "traduccion"]
     if not trads:
         return
@@ -776,6 +1058,24 @@ def _panel_traduccion(ctx: dict, S: dict, o: "ns.Asignacion", t: "ns.Asignacion"
 # =============================================================================================
 #  ⑤ SOMETER
 # =============================================================================================
+def _entregar_en_carpeta(ctx: dict, S: dict, plan: "nt.Plan", res: "ns.Resultado", producto: str, rotulo: str, firma_arm: str, r: dict) -> None:
+    """Modo PC: deja en la carpeta del trámite el dossier foliado, el plan de folios y SOMETER (con su número de versión; lo anterior pasa a BORRADORES). Completa `r`."""
+    c = S["_carpeta"]
+    t, estado = c["tramite"], c["estado"]
+    version = ne.siguiente_version(estado)
+    av: List[str] = []
+    entradas = list(ns.entradas_dossier(plan, S["asigs"], S["an"], S["archivos"], S["form_xlsx"], S["form_pdf"], producto=producto, rotulo=rotulo or producto, someter=res,
+                                        version=version, plan_con_version=True, con_documentos=False, avisos=av))
+    r["avisos"] = list(r["avisos"]) + av
+    r["version"], r["de_carpeta"] = version, True
+    resumen = {k: v for k, v in r.items() if k != "plan_xlsx"}
+    inf = ne.entregar(t, estado, entradas, version, {"sig": r["sig"], "sig_armado": firma_arm, "usuario": ctx.get("usuario", ""), "resumen": resumen})
+    for rel, motivo in inf.fallos:
+        r["avisos"].append(f"«{rel}»: {motivo}")
+    ne.anotar(estado, f"SOMETER armado (v{version}): {producto or 'sin nombre'}", ctx.get("usuario", ""))
+    ne.guardar_sesion(S, forzar=True)
+
+
 def _paso_someter(ctx: dict, S: dict, plan: "nt.Plan", est: "ns.Estado", datos: dict, prob: Optional[List[Tuple[str, str]]] = None):
     ss = st.session_state
     usuario = ctx.get("usuario", "")
@@ -796,7 +1096,8 @@ def _paso_someter(ctx: dict, S: dict, plan: "nt.Plan", est: "ns.Estado", datos: 
     borrador = False if listo else st.checkbox("Armar de todos modos, como borrador (el auditor marcará lo que falta)", value=False, key="nsui_borrador")
     importadores = [x.strip() for x in str(datos.get("importadores") or "").splitlines() if x.strip()]
     c1, c2, c3 = st.columns(3)
-    for clave, valor in (("producto", (datos.get("producto") or "").strip()), ("importador", importadores[0].split("|")[0].strip() if importadores else "")):
+    sugerido = S["_carpeta"]["tramite"].producto_sugerido if S.get("_carpeta") else ""                 # en el PC, el nombre del trámite dice de qué producto es
+    for clave, valor in (("producto", (datos.get("producto") or "").strip() or sugerido), ("importador", importadores[0].split("|")[0].strip() if importadores else "")):
         actual = str(ss.get(f"nsui_w_{clave}", S["g"].get(clave, "")) or "").strip()
         if valor and not actual:                                                       # lo que ya escribió la persona manda; si está vacío, se sugiere lo de «Datos del trámite»
             ss[f"nsui_w_{clave}"] = valor
@@ -811,26 +1112,41 @@ def _paso_someter(ctx: dict, S: dict, plan: "nt.Plan", est: "ns.Estado", datos: 
         contar = _p(o3.checkbox, "contar", True, "Las separadoras cuentan como folio")
         sep_cortes = _p(o4.checkbox, "sepcortes", True, "Separadora en cada PDF de SOMETER")
     mapa_pos = {"Arriba a la derecha": "sup_der", "Abajo a la derecha": "inf_der", "Arriba a la izquierda": "sup_izq", "Abajo a la izquierda": "inf_izq"}
+    pc = bool(S.get("_carpeta"))
+    encabezado = {"producto": producto.strip(), "solicitud": solicitud.strip(), "importador": importador.strip()}
+    opciones_folio = {"posicion_folio": mapa_pos[pos], "contar_separadoras": bool(contar), "tamano_hoja": tam.lower(), "incluir_separadora_en_cortes": bool(sep_cortes)}
+    igual, ult, firma_arm = False, None, ""
+    if pc:                                           # si nada cambió desde la última vez, no se arma otra versión (sería la misma con otro número)
+        firma_arm = hashlib.sha256(repr((_firma_estado(S, f"s|{producto}|{plan.hoja}"), sorted(opciones_folio.items()), sorted(encabezado.items()), rotulo, bool(listo))).encode("utf-8")).hexdigest()[:16]
+        ult = ne.ultima_entrega(S["_carpeta"]["estado"])
+        igual = bool(ult and ult.get("sig_armado") == firma_arm and not ult.get("fallos") and ne.entrega_completa(S["_carpeta"]["tramite"], ult) and S.get("someter"))
     if st.button("🧱 Armar el DOSSIER foliado y la carpeta SOMETER", type="primary", use_container_width=True, key="nsui_btn_armar", disabled=not (listo or borrador)):
-        barra = st.progress(0.0, text="Armando…")
+        if igual:
+            st.info(f"Ya está armado así (versión {ult['n']}): no cambió nada desde entonces. Si editaste el formulario o algún documento, la pantalla lo avisa y ahí sí se arma otra versión.")
+        else:
+            barra = st.progress(0.0, text="Armando…")
 
-        def avance(a, b, n):
-            barra.progress(min(a / max(b, 1), 1.0) * 0.9, text=f"Foliando: {n}")
+            def avance(a, b, n):
+                barra.progress(min(a / max(b, 1), 1.0) * 0.9, text=f"Foliando: {n}")
 
-        with st.spinner("Foliando y armando los PDF…"):
-            res = ns.armar_someter(plan, S["asigs"], S["an"], S["archivos"], S["form_pdf"], {"producto": producto.strip(), "solicitud": solicitud.strip(), "importador": importador.strip()},
-                                   {"posicion_folio": mapa_pos[pos], "contar_separadoras": bool(contar), "tamano_hoja": tam.lower(), "incluir_separadora_en_cortes": bool(sep_cortes)},
-                                   progreso=avance)
-            zip_full, av_z = ns.zip_dossier(plan, S["asigs"], S["an"], S["archivos"], S["form_xlsx"], S["form_pdf"], producto=producto, rotulo=rotulo or producto, someter=res)
-            zip_s = ns.zip_someter(res, S["asigs"], S["an"], S["archivos"], S["form_xlsx"])
-        barra.empty()
-        S["zip_full"], S["zip_someter"] = zip_full, zip_s
-        S["someter"] = {"sig": _firma_estado(S, f"s|{producto}|{plan.hoja}"), "items": res.items, "avisos": list(res.avisos) + list(av_z), "total_folios": res.total_folios,
-                        "total_paginas": res.total_paginas, "plan_xlsx": res.xlsx_plan, "producto": producto, "borrador": not listo, "n_cortes": len(res.cortes)}
-        S["auditoria"], S["aud_n"] = None, S["aud_n"] + 1
-        S["corrida_armador"] = na.registrar_corrida(ss, "armador", "SOMETER armado" + ("" if listo else " (borrador)"), f"{producto} · {res.total_folios} folios", usuario)
-        _registrar(ctx, f"Creación de Dossier guiada — SOMETER armado: {producto or 'sin nombre'} ({res.total_folios} folios, {len(res.cortes)} PDF)", res.total_folios)
-        st.rerun()
+            with st.spinner("Foliando y armando los PDF…"):
+                res = ns.armar_someter(plan, S["asigs"], S["an"], S["archivos"], S["form_pdf"], encabezado, opciones_folio, progreso=avance)
+                r = {"sig": _firma_estado(S, f"s|{producto}|{plan.hoja}"), "items": res.items, "avisos": list(res.avisos), "total_folios": res.total_folios,
+                     "total_paginas": res.total_paginas, "plan_xlsx": res.xlsx_plan, "producto": producto, "borrador": not listo, "n_cortes": len(res.cortes)}
+                if pc:
+                    _entregar_en_carpeta(ctx, S, plan, res, producto, rotulo, firma_arm, r)
+                    zip_full = zip_s = b""
+                else:
+                    zip_full, av_z = ns.zip_dossier(plan, S["asigs"], S["an"], S["archivos"], S["form_xlsx"], S["form_pdf"], producto=producto, rotulo=rotulo or producto, someter=res)
+                    zip_s = ns.zip_someter(res, S["asigs"], S["an"], S["archivos"], S["form_xlsx"])
+                    r["avisos"] = list(res.avisos) + list(av_z)
+            barra.empty()
+            S["zip_full"], S["zip_someter"] = zip_full, zip_s
+            S["someter"] = r
+            S["auditoria"], S["aud_n"] = None, S["aud_n"] + 1
+            S["corrida_armador"] = na.registrar_corrida(ss, "armador", "SOMETER armado" + ("" if listo else " (borrador)"), f"{producto} · {res.total_folios} folios", usuario)
+            _registrar(ctx, f"Creación de Dossier guiada — SOMETER armado: {producto or 'sin nombre'} ({res.total_folios} folios, {len(res.cortes)} PDF)", res.total_folios)
+            st.rerun()
     r = S.get("someter")
     if not r:
         return
@@ -846,12 +1162,21 @@ def _paso_someter(ctx: dict, S: dict, plan: "nt.Plan", est: "ns.Estado", datos: 
     k3.metric("Páginas del dossier", r["total_paginas"])
     st.dataframe(_tabla(r["items"]), hide_index=True, use_container_width=True)
     base = re.sub(r"[^A-Za-z0-9 ._-]+", "", r["producto"]).strip() or "tramite"
-    d1, d2, d3 = st.columns(3)
-    d1.download_button("📥 Carpeta DOSSIER completa (.zip)", data=S["zip_full"], file_name=f"DOSSIER {base}.zip", mime=ZIP_MIME, use_container_width=True, key="nsui_dl_full",
-                       help="Con los documentos (originales y traducciones), el dossier foliado, el plan de folios y la subcarpeta SOMETER. Descomprímela en la carpeta del trámite.")
-    d2.download_button("📥 Solo SOMETER (.zip)", data=S["zip_someter"], file_name=f"SOMETER {base}.zip", mime=ZIP_MIME, use_container_width=True, key="nsui_dl_someter",
-                       help="Un PDF por ítem y el Excel del formulario, para subir a la Oficina Virtual.")
-    d3.download_button("📥 Plan de folios (Excel)", data=r["plan_xlsx"], file_name=f"Plan de folios {base}.xlsx", mime=XLSX_MIME, use_container_width=True, key="nsui_dl_plan")
+    if r.get("de_carpeta") and S.get("_carpeta"):
+        t = S["_carpeta"]["tramite"]
+        st.success(f"✅ Quedó en la carpeta del trámite (versión {r.get('version', '')}).")
+        st.code(f"DOSSIER: {t.dossier}\nSOMETER: {t.someter}", language=None)
+        st.caption("En DOSSIER están el dossier foliado y el plan de folios (con el número de versión en el nombre); en SOMETER, un PDF por ítem y el Excel del formulario. "
+                   "Lo que cambió respecto a la versión anterior pasó a BORRADORES («… previo v1»): nada se borra.")
+        if r.get("plan_xlsx"):
+            st.download_button("📥 Plan de folios (Excel)", data=r["plan_xlsx"], file_name=f"Plan de folios {base}.xlsx", mime=XLSX_MIME, key="nsui_dl_plan")
+    else:
+        d1, d2, d3 = st.columns(3)
+        d1.download_button("📥 Carpeta DOSSIER completa (.zip)", data=S["zip_full"], file_name=f"DOSSIER {base}.zip", mime=ZIP_MIME, use_container_width=True, key="nsui_dl_full",
+                           help="Con los documentos (originales y traducciones), el dossier foliado, el plan de folios y la subcarpeta SOMETER. Descomprímela en la carpeta del trámite.")
+        d2.download_button("📥 Solo SOMETER (.zip)", data=S["zip_someter"], file_name=f"SOMETER {base}.zip", mime=ZIP_MIME, use_container_width=True, key="nsui_dl_someter",
+                           help="Un PDF por ítem y el Excel del formulario, para subir a la Oficina Virtual.")
+        d3.download_button("📥 Plan de folios (Excel)", data=r["plan_xlsx"], file_name=f"Plan de folios {base}.xlsx", mime=XLSX_MIME, use_container_width=True, key="nsui_dl_plan")
     st.caption("La columna **FOLIO** del formulario la llenas tú con los rangos de esta tabla (no toqué el formulario). Siguiente: audita SOMETER en el paso ⑥.")
     if S["corrida_armador"]:
         with st.expander("¿El armado salió bien? Cuéntale al equipo"):
@@ -881,6 +1206,15 @@ def _contexto_auditoria(S: dict, plan: "nt.Plan", datos: dict, veredictos: Dict[
     if S["form_xlsx"]:
         ctx["formulario_xlsx"] = S["form_xlsx"][1]
     if de_lo_armado:
+        reg = S.get("firma_form") or {}                                    # ¿la persona confirmó que el PDF del formulario lleva las firmas? (vale para ese PDF, no para otro)
+        confirmada = bool(S["form_pdf"] and reg.get("ok") and reg.get("hash") == ns.hash_corto(S["form_pdf"][1]))
+        ctx["formulario_firmas"] = confirmada
+        ctx["formulario_firmas_por"] = str(reg.get("quien") or "") if confirmada else ""
+        if _docs_manuales(S):                                               # lo mismo con la firma de la declaración de manuales (vale para ese archivo, no para otro)
+            rm = S.get("firma_manuales") or {}
+            ok_m = bool(rm.get("ok") and rm.get("hash") == _sello_manuales(S))
+            ctx["manuales_firmada"] = ok_m
+            ctx["manuales_firmada_por"] = str(rm.get("quien") or "") if ok_m else ""
         if _exigir(S):
             revs: Dict[int, List[dict]] = {}
             for n, docs in ns.docs_por_item(plan, S["asigs"], S["an"]).items():
@@ -911,8 +1245,9 @@ def _paso_auditor(ctx: dict, S: dict, plan: "nt.Plan", datos: dict, veredictos: 
     st.markdown("<div class='ag-fila'>" + mui._cara("auditor_someter", "reposo", 64) + "<p>" + (f"{_esc(q)}, el auditor, " if q else "El auditor ")
                 + "relee la carpeta SOMETER <b>tal como la recibiría la Oficina Virtual</b>: los archivos, los ítems, los folios contra la columna FOLIO del formulario, los idiomas y que la "
                 "traducción del CVL sea oficial. Solo avisa: no cambia nada.</p></div>", unsafe_allow_html=True)
-    hay_armada = bool(S.get("someter")) and bool(S["zip_someter"])
-    opciones = ["La carpeta SOMETER que armé en el paso ⑤", "Otra carpeta SOMETER (la subo como ZIP o PDF)"]
+    pc = bool(S.get("_carpeta"))
+    hay_armada = bool(S.get("someter")) and (ne.hay_someter(S["_carpeta"]["tramite"]) if pc else bool(S["zip_someter"]))
+    opciones = ["La carpeta SOMETER del trámite (la que armé en el paso ⑤)" if pc else "La carpeta SOMETER que armé en el paso ⑤", "Otra carpeta SOMETER (la subo como ZIP o PDF)"]
     origen = st.radio("¿Qué auditamos?", opciones, index=0, horizontal=True, key="nsui_aud_origen", label_visibility="collapsed")
     carpeta: Dict[str, bytes] = {}
     de_lo_armado = origen == opciones[0]
@@ -929,7 +1264,7 @@ def _paso_auditor(ctx: dict, S: dict, plan: "nt.Plan", datos: dict, veredictos: 
     puede = (de_lo_armado and hay_armada) or (not de_lo_armado and bool(carpeta))
     if st.button("🧾 Auditar SOMETER", type="primary", use_container_width=True, key="nsui_btn_auditar", disabled=not puede):
         if de_lo_armado:
-            carpeta = nau.archivos_de_zip(S["zip_someter"])
+            carpeta = ne.leer_someter(S["_carpeta"]["tramite"]) if pc else nau.archivos_de_zip(S["zip_someter"])     # en el PC se lee lo que hay en el disco: también lo que se cambió a mano
         barra = st.progress(0.0, text="Revisando…")
 
         def avance(a, b, txt):
@@ -1010,6 +1345,15 @@ def _mostrar_auditoria(ctx: dict, S: dict, plan: "nt.Plan", aud: "nau.Auditoria"
 # =============================================================================================
 #  La pantalla
 # =============================================================================================
+def _reiniciar() -> dict:
+    """Modo PC: borra todo lo de la pantalla (y los valores de sus controles) para abrir otro trámite desde cero. Devuelve el estado nuevo."""
+    ss = st.session_state
+    for k in [k for k in ss.keys() if isinstance(k, str) and k.startswith("nsui_")]:
+        del ss[k]
+    ss["nsui"] = {}
+    return _S()
+
+
 def render(ctx: dict):
     ss = st.session_state
     st.markdown(mui.CSS + CSS, unsafe_allow_html=True)
@@ -1020,12 +1364,19 @@ def render(ctx: dict):
         st.info("La guía cubre por ahora el registro nuevo de dispositivos médicos y de equipos biomédicos.")
         return
     S = _S()
+    S.pop("_vistos", None)
     q = mui._quien("armador")
-    st.markdown(f"<div class='ag-fila'>{mui._cara('armador', 'reposo', 72)}<p>El recorrido de Tree{(' con ' + _esc(q) + ', el armador') if q else ''}: <b>subes los documentos</b>, "
-                "te digo qué falta (y si solo faltan las traducciones, te las pido), <b>bajas la carpeta DOSSIER en un ZIP</b> lista para descomprimir, subes tus traducciones y armo "
+    pc = nue.activo()
+    paso_dossier = ("la carpeta <b>DOSSIER se organiza sola</b> con los nombres de Tree" if pc else "<b>bajas la carpeta DOSSIER en un ZIP</b> lista para descomprimir")
+    st.markdown(f"<div class='ag-fila'>{mui._cara('armador', 'reposo', 72)}<p>El recorrido de Tree{(' con ' + _esc(q) + ', el armador') if q else ''}: <b>subes los documentos</b>"
+                f"{' (quedan guardados en la carpeta del trámite)' if pc else ''}, te digo qué falta (y si solo faltan las traducciones, te las pido), {paso_dossier}, subes tus traducciones y armo "
                 "<b>SOMETER con un solo PDF por ítem</b>; al final el auditor lo revisa como lo recibiría el INVIMA. Los agentes solo avisan: no llenan el formulario.</p></div>", unsafe_allow_html=True)
     if na.aviso_persistencia(ss):
         st.caption("⚠️ " + na.aviso_persistencia(ss))
+    if pc and not nue.panel(ctx, S, _reiniciar):                         # modo PC: primero se elige el trámite (su carpeta); si no hay uno abierto, solo se ve el selector
+        return
+    if pc:
+        ne.refrescar_formularios(S)                                      # el formulario se vuelve a leer del disco si la persona lo editó en Excel
     banner = st.container()
     tabs = st.tabs(PASOS)
     with tabs[0]:
@@ -1050,3 +1401,10 @@ def render(ctx: dict):
         _paso_someter(ctx, S, plan, est, datos, prob)
     with tabs[5]:
         _paso_auditor(ctx, S, plan, datos, veredictos)
+    if pc and S.get("_carpeta"):                                          # al final de la vuelta: organizar DOSSIER con los nombres de Tree y guardar lo que cambió
+        try:
+            deseados = ns.nombres_dossier(plan, S["asigs"], S["an"])
+        except Exception as e:                                           # noqa: BLE001
+            st.warning(f"No pude calcular los nombres de DOSSIER ({type(e).__name__}: {e}). Lo demás se guarda igual.")
+            deseados = None
+        nue.cierre(ctx, S, deseados)

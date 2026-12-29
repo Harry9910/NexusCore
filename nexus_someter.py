@@ -24,7 +24,7 @@ import re
 import unicodedata
 import zipfile
 from dataclasses import dataclass, field
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 import nexus_cvl as ncv
 import nexus_idioma as ni
@@ -35,6 +35,8 @@ REGLAS = {
         "Reconoce cada archivo que subes por el numeral con que empieza su nombre («4. CVL …») o, si no lo tiene, por lo que dice adentro; lo ubica en su ítem del formulario y te pregunta cuando no está seguro.",
         "Arma la carpeta DOSSIER como la de Tree: los documentos sueltos con el nombre «numeral. DESCRIPCIÓN SUFIJO» (EN, ES, EN-ES…) y las subcarpetas SOMETER, BORRADORES y VARIOS, en un ZIP para descomprimir en la carpeta del trámite.",
         "No toca el formulario: solo copia tu Excel dentro del DOSSIER. El FOLIO, los datos y la firma los pones tú.",
+        "En los registros nuevos de riesgo I y IIa el portal exige una declaración de que se poseen manuales de operación y mantenimiento en castellano y de su entrega al usuario: la reconoce, la pide como faltante "
+        "(la prepara Tree con el membrete del cliente y la firma el representante legal) y la lleva suelta a SOMETER («0. DECLARACION DE MANUALES»), sin folio. En equipos biomédicos es el ítem 15.",
         "Si ya están todos los documentos y revisados y solo falta traducir, lo dice y te pide subir las traducciones (las haces tú).",
         "Qué es traducción de qué lo decide el CONTENIDO (el idioma del texto, las fechas, los números y los códigos que se conservan, y las páginas), nunca el nombre del archivo: una traducción puede llamarse «ES», «traducido», «scan_0042» o igual que el original. Toma el ítem y el nombre de su original.",
         "Con las traducciones agrega cada una junto a su original y arma el DOSSIER foliado y la carpeta SOMETER con un solo PDF por ítem (todos los documentos del ítem juntos, cada original seguido de su traducción), sin hipervínculos y con el folio en cada página.",
@@ -57,6 +59,9 @@ RAIZ = "DOSSIER"                                                  # la carpeta q
 CARPETAS_VACIAS = ("SOMETER", "BORRADORES", "VARIOS")            # las que trae la carpeta DOSSIER de Tree
 SIGLA_EXENCION = "EXENCION TARIFA"
 SIGLA_CESION = "CESION TARIFA"                                    # «0. CESIÓN DE TARIFA»: va a SOMETER tal cual, no se folia
+SIGLA_MANUALES = nt.SIGLA_DECL_MANUALES                           # «0. DECLARACIÓN DE MANUALES»: carta suelta que el portal pide al someter un registro nuevo de riesgo I y IIa; no se folia
+NOMBRE_SOMETER_MANUALES = "0. DECLARACION DE MANUALES"
+SUELTOS = (SIGLA_CESION, SIGLA_MANUALES)                          # documentos con «0.»: no son un ítem del formulario, van tal cual a SOMETER y no se folian
 ITEM_ERL = 6                                                      # los documentos de exención de tarifa van primero dentro del PDF del ítem 6
 MAX_PAGINAS_OCR = 3                                               # basta para saber el idioma de un escaneo
 
@@ -165,7 +170,7 @@ DESCRIPCION_DOSSIER = {
     "ANALISIS RIESGOS": "ANÁLISIS DE RIESGOS", "LISTA NORMAS": "LISTA DE NORMAS", "HIST COMERCIAL": "HISTORIAL COMERCIAL", "ESTUDIOS CLINICOS": "ESTUDIOS CLÍNICOS",
     "TARJETA IMPLANTABLE": "TARJETA IMPLANTABLE", "DECL IMPORTADOR": "DECLARACIÓN DEL IMPORTADOR", "CERT CALIDAD": "CERTIFICADO DE CALIDAD",
     "DECL IMPORTADOR TC": "DECLARACIÓN DEL IMPORTADOR TECNOLOGÍA CONTROLADA", "DECL FABRICANTE TC": "DECLARACIÓN DEL FABRICANTE TECNOLOGÍA CONTROLADA",
-    SIGLA_EXENCION: "EXENCIÓN DE TARIFA", SIGLA_CESION: "CESIÓN DE TARIFA",
+    SIGLA_EXENCION: "EXENCIÓN DE TARIFA", SIGLA_CESION: "CESIÓN DE TARIFA", SIGLA_MANUALES: "DECLARACIÓN DE MANUALES",
 }
 DESCRIPCION_EXENCION = {"carta_contador": "CARTA DEL CONTADOR", "cedula": "CÉDULA DEL CONTADOR", "tarjeta_profesional": "TARJETA PROFESIONAL DEL CONTADOR"}
 # título de la hoja separadora de cada ítem (el que se lee en el dossier foliado)
@@ -385,8 +390,9 @@ def separar_repetidos(entradas: List[Tuple[str, bytes]], existentes: Optional[Li
     Mismo contenido pero el nombre lo pone en OTRO ítem: entra como documento aparte. El equipo usa un mismo estudio en dos ítems (p. ej. como «11. Método de esterilización»
     y como «13. Vida útil») y en el dossier ese estudio va dos veces, cada una con sus folios; saltarlo dejaba el segundo ítem sin documento."""
     vistos: Dict[str, List[Tuple[str, Optional[int]]]] = {}
-    for nombre, datos in (existentes or []):
-        vistos.setdefault(hash_corto(datos), []).append((nombre, parsear_nombre(nombre).numeral))
+    for nombre, datos in (existentes or []):                          # `datos` puede ser el contenido o, para no volver a leerlo del disco, su identificador (hash_corto)
+        h = datos if isinstance(datos, str) else hash_corto(datos)
+        vistos.setdefault(h, []).append((nombre, parsear_nombre(nombre).numeral))
     nuevos: List[Tuple[str, bytes]] = []
     avisos: List[str] = []
     for nombre, datos in entradas:
@@ -509,6 +515,30 @@ def puntuar(an: Analisis, siglas_posibles) -> Dict[str, float]:
     return res
 
 
+_RE_MAN_A = re.compile(r"\bmanuales? de operacion y mantenimiento\b")
+_RE_MAN_IDIOMA = re.compile(r"\b(castellano|espanol)\b")
+_RE_MAN_ENTREGA = re.compile(r"\b(entrega\w*|entregar\w*|suministr\w*)\b")
+_RE_MAN_DECLARA = re.compile(r"\b(certifica\w*|declara\w*|garantiza\w*|posee\w*|afirma\w*|manifiesta\w*|se compromete\w*)\b")
+
+
+def declara_manuales(an: Analisis) -> str:
+    """¿Es la carta que declara que se poseen manuales de operación y mantenimiento en castellano y que se entregan al usuario (la que pide el portal en los registros
+    nuevos de riesgo I y IIa)? «alta» · «media» · «» (no). Por su nombre («Declaración de importador (manuales)») o por lo que dice; un manual de usuario NO es esto:
+    nunca se decide por la sola palabra «manual»."""
+    nombre = _norm(_sin_extension(an.nombre))
+    texto = _norm(an.texto or "")
+    if re.search(r"\b(declaracion|declaration)\b", nombre) and re.search(r"\bmanuales?\b", nombre):
+        return "alta"
+    corto = 0 < an.n_paginas <= 3                                    # la carta es de una página; un manual tiene muchas
+    if corto and _RE_MAN_A.search(texto) and _RE_MAN_IDIOMA.search(texto) and _RE_MAN_ENTREGA.search(texto) and re.search(r"\busuario", texto) and _RE_MAN_DECLARA.search(texto):
+        return "alta"
+    if re.search(r"\bimportador\b", nombre) and re.search(r"\bmanuales\b", nombre):
+        return "media"
+    if corto and _RE_MAN_A.search(texto) and re.search(r"\busuario", texto) and _RE_MAN_DECLARA.search(texto):
+        return "media"
+    return ""
+
+
 def _otro_item_por_contenido(an: Analisis, plan: "nt.Plan", it: "nt.ItemAnexo") -> Optional[Tuple[str, float]]:
     """El número del nombre dice el ítem `it`, pero ni el nombre ni el texto traen nada de ese ítem y sí, con claridad, de otro: (sigla del otro, puntaje) o None.
     Solo cuando el ítem del número se puede reconocer por palabras (el formulario no) y no hay NINGUNA señal de él: un número bien puesto nunca se contradice."""
@@ -532,6 +562,16 @@ def reconocer(an: Analisis, plan: "nt.Plan") -> Sugerencia:
     por_n = {it.n: it for it in plan.anexos if it.n is not None}
     por_clave = {it.clave: it for it in plan.anexos}
     nom = an.nombre_parseado
+    # 0a. declaración de manuales de operación y mantenimiento (la pide el portal): se reconoce por lo que es, no por el número de su nombre («15.» o «8.D» no la ubican bien).
+    #     En equipos biomédicos es el ítem 15 («Declaración del importador»); en dispositivos médicos va suelta, sin folio.
+    if SIGLA_MANUALES in por_clave or "DECL IMPORTADOR" in por_clave:
+        seguro = declara_manuales(an)
+        if seguro:
+            aparte = f" El número de su nombre ({nom.numeral}) no cuenta: esta carta no es un ítem del formulario de dispositivos médicos." if (nom.numeral not in (None, 0) and SIGLA_MANUALES in por_clave) else ""
+            if SIGLA_MANUALES in por_clave:
+                return Sugerencia(SIGLA_MANUALES, seguro, "palabras", "Es la declaración de manuales de operación y mantenimiento en castellano: la pide el portal; va suelta a SOMETER "
+                                  "(«0. DECLARACION DE MANUALES»), sin folio." + aparte)
+            return Sugerencia("DECL IMPORTADOR", seguro, "palabras", "Es la declaración de manuales de operación y mantenimiento en castellano: en equipos biomédicos es el ítem 15 (declaración del importador).")
     # 0. cesión de tarifa (no es un ítem del formulario): el nombre lo dice, o empieza por «0.» y el contenido está de acuerdo
     if re.search(r"cesion (de )?tarifa", _norm(nom.original)):
         return Sugerencia(SIGLA_CESION, "alta", "numero", "Va a SOMETER tal cual («0. CESIÓN DE TARIFA»): no se folia.")
@@ -896,7 +936,7 @@ def _item_de(plan: "nt.Plan", a: Asignacion) -> Optional["nt.ItemAnexo"]:
 
 
 def claves_validas(plan: "nt.Plan") -> set:
-    return {it.clave for it in plan.anexos if it.n is not None} | {SIGLA_EXENCION, SIGLA_CESION}
+    return {it.clave for it in plan.anexos if it.n is not None} | {SIGLA_EXENCION, SIGLA_CESION} | ({SIGLA_MANUALES} if any(it.clave == SIGLA_MANUALES for it in plan.anexos) else set())
 
 
 def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis]) -> List[str]:
@@ -914,7 +954,7 @@ def emparejar(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis])
             a.rol = "original"
         if not a.par_manual:
             a.par, a.par_razon = "", ""
-    act = [a for a in asigs if a.incluir and a.id in an and a.clave != SIGLA_CESION and not an[a.id].es_excel]
+    act = [a for a in asigs if a.incluir and a.id in an and a.clave not in SUELTOS and not an[a.id].es_excel]
     por_id = {a.id: a for a in act}
 
     def codigo(x: Asignacion) -> str:
@@ -1166,7 +1206,7 @@ def sufijo_idioma(an: Analisis, a: Asignacion) -> str:
 def nombre_dossier(plan: "nt.Plan", an: Analisis, a: Asignacion, letra: str, descripcion: str = "") -> str:
     """«4. CVL FDA APOSTILLADO EN.pdf» · «9.A EVALUACIÓN DE DESEMPEÑO ES.pdf». `descripcion`: la de su original, para la traducción (el nombre del archivo de una
     traducción puede no decir nada: depende de la plataforma con que se tradujo)."""
-    if a.clave == SIGLA_CESION:
+    if a.clave in SUELTOS:
         num = "0"
     else:
         it = _item_de(plan, a)
@@ -1202,8 +1242,8 @@ def nombres_dossier(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Anal
         for a in por_item[n]:
             o = por_id.get(a.par) if a.rol == "traduccion" else None
             res[a.id] = _unico(nombre_dossier(plan, an[a.id], a, letras.get(a.id, a.letra), descripcion_doc(an[o.id], o) if o else ""), usados)
-    for a in asigs:                                                  # la cesión de tarifa va suelta, con su 0.
-        if a.incluir and a.clave == SIGLA_CESION and a.id in an:
+    for a in asigs:                                                  # la cesión de tarifa y la declaración de manuales van sueltas, con su 0.
+        if a.incluir and a.clave in SUELTOS and a.id in an:
             res[a.id] = _unico(nombre_dossier(plan, an[a.id], a, ""), usados)
     return res
 
@@ -1348,16 +1388,45 @@ def estado_tramite(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Anali
             fila["Estado"], fila["Detalle"] = "✅ Listo", extra.strip()
         est.filas.append(fila)
 
+    # la declaración de manuales (suelta: la pide el portal en los registros nuevos de riesgo I y IIa; en equipos biomédicos es el ítem 15 y ya se revisó arriba)
+    it_man = next((it for it in plan.anexos if it.clave == SIGLA_MANUALES), None)
+    if it_man is not None:
+        man = [d for d in activos if d.clave == SIGLA_MANUALES]
+        fila = {"N": 0, "Ítem": it_man.titulo, "Documentos": len(man), "Estado": "", "Detalle": ""}
+        if it_man.estado == nt.NA or (it_man.estado == nt.COND and it_man.aplica is False):
+            fila["Estado"] = "⚠️ No aplica" if man else "➖ No aplica"
+            fila["Detalle"] = it_man.condicion + (" Hay una declaración incluida: se entrega igual." if man else "")
+        elif it_man.estado == nt.COND and it_man.aplica is None:
+            est.por_definir.append({"n": None, "titulo": it_man.titulo, "condicion": it_man.condicion})
+            fila["Estado"], fila["Detalle"] = "❓ Por definir", it_man.condicion
+        elif not man:
+            est.faltan.append({"n": None, "titulo": it_man.titulo, "motivo": "no hay ningún documento: la prepara Tree con el membrete del cliente y la firma el representante legal", "ayuda": it_man.nota})
+            fila["Estado"], fila["Detalle"] = "❌ Falta", "No hay ningún documento. " + it_man.nota
+        else:
+            problemas = []
+            for d in man:
+                v = veredicto_de(d, veredictos)
+                if v == NO_SIRVE:
+                    est.no_sirven.append({"id": d.id, "n": None, "nombre": an[d.id].nombre})
+                    problemas.append(f"«{_nombre_corto(an[d.id])}» NO SIRVE")
+                elif exigir_revision and v != SIRVE:
+                    est.por_revisar.append({"id": d.id, "n": None, "nombre": an[d.id].nombre, "veredicto": v or "sin revisar"})
+                    problemas.append(f"«{_nombre_corto(an[d.id])}» sin revisar" if not v else f"«{_nombre_corto(an[d.id])}» por revisar")
+            if len(man) > 1:
+                problemas.append(f"hay {len(man)} declaraciones: a SOMETER solo debe ir la firmada")
+            fila["Estado"], fila["Detalle"] = ("🟡 Pendiente", "; ".join(problemas)) if problemas else ("✅ Listo", "Va suelta a SOMETER, sin folio. Confirma que lleva la firma del representante legal (paso ②).")
+        est.filas.append(fila)
+
     est.n_traducciones = sum(1 for a in activos if a.rol == "traduccion")
     est.n_originales = len(activos) - est.n_traducciones
     est.filas.sort(key=lambda f: f["N"])
     # --- el mensaje
     if est.faltan:
         est.codigo, est.titulo = "faltan", "Faltan documentos"
-        est.mensaje = "Faltan: " + "; ".join(f"{f['n']}. {f['titulo']} ({f['motivo']})" for f in est.faltan)
+        est.mensaje = "Faltan: " + "; ".join(f"{(str(f['n']) + '. ') if f['n'] is not None else ''}{f['titulo']} ({f['motivo']})" for f in est.faltan)
     elif est.por_definir:
         est.codigo, est.titulo = "definir", "Falta definir qué aplica"
-        est.mensaje = "Define si aplican: " + "; ".join(f"{f['n']}. {f['titulo']}" for f in est.por_definir)
+        est.mensaje = "Define si aplican: " + "; ".join(f"{(str(f['n']) + '. ') if f['n'] is not None else ''}{f['titulo']}" for f in est.por_definir)
     elif est.sin_asignar:
         est.codigo, est.titulo = "sin_asignar", "Hay documentos sin ítem"
         est.mensaje = "Asigna un ítem a: " + "; ".join(f["nombre"] for f in est.sin_asignar[:8])
@@ -1396,7 +1465,7 @@ def tabla_documentos(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Ana
         nt_ = necesita_traduccion(x, a)
         o = next((y for y in asigs if y.id == a.par and y.id in an), None) if a.rol == "traduccion" and a.par else None
         filas.append({
-            "Archivo": x.nombre, "Ítem": (f"{it.n}. {it.titulo[:48]}" if it else ("0. Cesión de tarifa" if a.clave == SIGLA_CESION else "— sin asignar —")),
+            "Archivo": x.nombre, "Ítem": (f"{it.n}. {it.titulo[:48]}" if it else ("0. Cesión de tarifa" if a.clave == SIGLA_CESION else "0. Declaración de manuales (suelta)" if a.clave == SIGLA_MANUALES else "— sin asignar —")),
             "Tipo": "Traducción" if a.rol == "traduccion" else "Original", "Idioma": etiqueta_idioma(x, a),
             "Se traduce": "—" if a.rol == "traduccion" else ("Sí" if nt_ else "No" if nt_ is False else "?"),
             "Revisión": veredicto_de(a, veredictos or {}) or "sin revisar", "Páginas": x.n_paginas, "Cómo quedará en el DOSSIER": nombres.get(a.id, ""),
@@ -1536,41 +1605,76 @@ def nombre_formulario(producto: str, ext: str) -> str:
     return f"1. FORMULARIO RSN{(' ' + p) if p else ''}.{ext}"
 
 
+def entradas_someter(someter: Resultado, asigs: List[Asignacion], an: Dict[str, Analisis], archivos: Dict[str, bytes], formulario_xlsx: Optional[Tuple[str, bytes]] = None,
+                     avisos: Optional[List[str]] = None) -> Iterator[Tuple[str, bytes]]:
+    """Los archivos de la carpeta SOMETER, uno a uno: (nombre dentro de SOMETER, contenido). Un PDF por ítem, la cesión de tarifa tal cual y el Excel del formulario.
+    Los usan el ZIP (en línea) y la carpeta del trámite (en el PC): así los nombres no pueden diferir entre uno y otro."""
+    avisos = avisos if avisos is not None else []
+    for nombre, datos in someter.cortes.items():
+        yield nombre, datos
+    for a in asigs:                                                      # la cesión de tarifa va a SOMETER tal cual
+        if a.incluir and a.clave == SIGLA_CESION and a.id in archivos and a.id in an:
+            try:
+                cesion = _a_pdf(an[a.id], archivos[a.id])
+            except Exception as e:                                       # noqa: BLE001
+                avisos.append(f"No pude pasar la cesión de tarifa a PDF ({type(e).__name__}).")
+                continue
+            yield "0. CESION DE TARIFA.pdf", cesion
+    usados_man = 0
+    for a in asigs:                                                      # la declaración de manuales también va tal cual (suelta, sin folio); si hay más de una, cada una con su nombre
+        if a.incluir and a.clave == SIGLA_MANUALES and a.id in archivos and a.id in an:
+            try:
+                carta = _a_pdf(an[a.id], archivos[a.id])
+            except Exception as e:                                       # noqa: BLE001
+                avisos.append(f"No pude pasar la declaración de manuales a PDF ({type(e).__name__}).")
+                continue
+            usados_man += 1
+            yield (NOMBRE_SOMETER_MANUALES + (f" ({usados_man})" if usados_man > 1 else "") + ".pdf"), carta
+    if usados_man > 1:
+        avisos.append("Hay más de una declaración de manuales: a SOMETER solo debe ir la firmada. Quita la que no vaya.")
+    if formulario_xlsx:
+        yield "3. FORMULARIO UNICO.xlsx", formulario_xlsx[1]
+
+
+def entradas_dossier(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis], archivos: Dict[str, bytes], formulario_xlsx: Optional[Tuple[str, bytes]] = None,
+                     formulario_pdf: Optional[Tuple[str, bytes]] = None, producto: str = "", rotulo: str = "", someter: Optional[Resultado] = None, version: int = 1,
+                     plan_con_version: bool = False, con_documentos: bool = True, avisos: Optional[List[str]] = None) -> Iterator[Tuple[str, bytes]]:
+    """Los archivos de la carpeta DOSSIER, uno a uno: (ruta dentro de DOSSIER, contenido); las carpetas vacías terminan en «/».
+    Con `someter` (etapa 2) lleva además el dossier foliado, el plan de folios y la subcarpeta SOMETER llena.
+    `con_documentos=False` omite los documentos y las copias del formulario (en el PC ya están en la carpeta del trámite y solo se escribe lo que genera el armado)."""
+    avisos = avisos if avisos is not None else []
+    nombres = someter.nombres if (someter and someter.nombres) else nombres_dossier(plan, asigs, an)
+    for c in CARPETAS_VACIAS:
+        yield f"{c}/", b""
+    if con_documentos:
+        for id_, nombre in nombres.items():
+            if id_ in archivos:
+                yield nombre, archivos[id_]
+            else:
+                avisos.append(f"No tengo el archivo de «{nombre}»: no quedó en el ZIP.")
+        if formulario_xlsx:
+            yield nombre_formulario(producto, "xlsx"), formulario_xlsx[1]
+        if formulario_pdf:
+            yield nombre_formulario(producto, "pdf"), formulario_pdf[1]
+    if someter is not None:
+        rot = limpiar_nombre(rotulo or producto or "trámite", 60)
+        if someter.pdf:
+            yield f"DOSSIER {rot} FOLIADO v{int(version)}.pdf", someter.pdf
+        if someter.xlsx_plan:
+            yield (f"Plan de folios {rot} v{int(version)}.xlsx" if plan_con_version else f"Plan de folios {rot}.xlsx"), someter.xlsx_plan
+        for nombre, datos in entradas_someter(someter, asigs, an, archivos, formulario_xlsx, avisos):
+            yield f"SOMETER/{nombre}", datos
+
+
 def zip_dossier(plan: "nt.Plan", asigs: List[Asignacion], an: Dict[str, Analisis], archivos: Dict[str, bytes], formulario_xlsx: Optional[Tuple[str, bytes]] = None,
                 formulario_pdf: Optional[Tuple[str, bytes]] = None, producto: str = "", rotulo: str = "", someter: Optional[Resultado] = None) -> Tuple[bytes, List[str]]:
     """ZIP con la carpeta DOSSIER: los documentos con su nombre de Tree y las subcarpetas SOMETER, BORRADORES y VARIOS.
     Con `someter` (etapa 2) lleva además el dossier foliado, el plan de folios y la carpeta SOMETER llena."""
     avisos: List[str] = []
-    nombres = someter.nombres if (someter and someter.nombres) else nombres_dossier(plan, asigs, an)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for c in CARPETAS_VACIAS:
-            zf.writestr(f"{RAIZ}/{c}/", b"")
-        for id_, nombre in nombres.items():
-            if id_ in archivos:
-                zf.writestr(f"{RAIZ}/{nombre}", archivos[id_])
-            else:
-                avisos.append(f"No tengo el archivo de «{nombre}»: no quedó en el ZIP.")
-        if formulario_xlsx:
-            zf.writestr(f"{RAIZ}/{nombre_formulario(producto, 'xlsx')}", formulario_xlsx[1])
-        if formulario_pdf:
-            zf.writestr(f"{RAIZ}/{nombre_formulario(producto, 'pdf')}", formulario_pdf[1])
-        if someter is not None:
-            rot = limpiar_nombre(rotulo or producto or "trámite", 60)
-            if someter.pdf:
-                zf.writestr(f"{RAIZ}/DOSSIER {rot} FOLIADO v1.pdf", someter.pdf)
-            if someter.xlsx_plan:
-                zf.writestr(f"{RAIZ}/Plan de folios {rot}.xlsx", someter.xlsx_plan)
-            for nombre, datos in someter.cortes.items():
-                zf.writestr(f"{RAIZ}/SOMETER/{nombre}", datos)
-            for a in asigs:                                              # la cesión de tarifa va a SOMETER tal cual
-                if a.incluir and a.clave == SIGLA_CESION and a.id in archivos and a.id in an:
-                    try:
-                        zf.writestr(f"{RAIZ}/SOMETER/0. CESION DE TARIFA.pdf", _a_pdf(an[a.id], archivos[a.id]))
-                    except Exception as e:                               # noqa: BLE001
-                        avisos.append(f"No pude pasar la cesión de tarifa a PDF ({type(e).__name__}).")
-            if formulario_xlsx:
-                zf.writestr(f"{RAIZ}/SOMETER/3. FORMULARIO UNICO.xlsx", formulario_xlsx[1])
+        for nombre, datos in entradas_dossier(plan, asigs, an, archivos, formulario_xlsx, formulario_pdf, producto, rotulo, someter, avisos=avisos):
+            zf.writestr(f"{RAIZ}/{nombre}", datos)
     return buf.getvalue(), avisos
 
 
@@ -1578,14 +1682,6 @@ def zip_someter(someter: Resultado, asigs: List[Asignacion], an: Dict[str, Anali
     """Solo la carpeta SOMETER (los PDF por ítem + la cesión + el Excel del formulario), lista para subir a la Oficina Virtual."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for nombre, datos in someter.cortes.items():
+        for nombre, datos in entradas_someter(someter, asigs, an, archivos, formulario_xlsx):
             zf.writestr(nombre, datos)
-        for a in asigs:
-            if a.incluir and a.clave == SIGLA_CESION and a.id in archivos and a.id in an:
-                try:
-                    zf.writestr("0. CESION DE TARIFA.pdf", _a_pdf(an[a.id], archivos[a.id]))
-                except Exception:                                        # noqa: BLE001
-                    pass
-        if formulario_xlsx:
-            zf.writestr("3. FORMULARIO UNICO.xlsx", formulario_xlsx[1])
     return buf.getvalue()
