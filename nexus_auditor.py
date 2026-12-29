@@ -481,9 +481,7 @@ def _estan_en(ini: int, fin: int, idiomas: str) -> str:
 
 def auditar(plan: "nt.Plan", archivos: Dict[str, bytes], contexto: Optional[dict] = None, usar_ocr: bool = True, progreso=None) -> Auditoria:
     """`archivos`: nombre -> bytes de lo que hay en la carpeta SOMETER. `contexto` (todo opcional): formulario_xlsx (bytes), revisiones {ítem: [{"nombre","veredicto"}]},
-    sin_traducir_items (ítems cuya falta de traducción decidió la persona), referencias (lista), firma_confirmada (bool), firma_confirmada_por (str),
-    formulario_firmas (bool: la persona confirmó que el PDF del formulario lleva las firmas; si la clave no viene, no se evalúa) y formulario_firmas_por (str),
-    manuales_firmada (bool: la persona confirmó que la declaración de manuales lleva la firma del representante legal; si la clave no viene, no se evalúa) y manuales_firmada_por (str)."""
+    sin_traducir_items (ítems cuya falta de traducción decidió la persona), referencias (lista), firma_confirmada (bool), firma_confirmada_por (str)."""
     ctx = contexto or {}
     aud = Auditoria()
     H = aud.hallazgos
@@ -594,18 +592,6 @@ def auditar(plan: "nt.Plan", archivos: Dict[str, bytes], contexto: Optional[dict
     if 1 not in por_n:
         h("B", "B5", REV, "Falta el PDF del formulario firmado", "El ítem 1 va en PDF (el formulario impreso y firmado, con la columna FOLIO diligenciada).", item=1,
           como="Imprime el formulario a PDF, fírmalo y agrégalo como «1. FORMULARIO UNICO.pdf».")
-    elif "formulario_firmas" in ctx:                                           # las firmas son un dibujo: no se comprueban por el texto; las confirma la persona al mirar el PDF
-        x1 = por_n[1][0]
-        if ctx.get("formulario_firmas"):
-            quien = str(ctx.get("formulario_firmas_por") or "")
-            h("B", "B6", OK, "Formulario firmado", (f"Lo confirmó {quien}: " if quien else "Confirmado: ") + "lleva las firmas del director técnico y del representante legal o apoderado.",
-              item=1, archivo=x1.nombre)
-        else:
-            digital = sum(len(t or "") for t in x1.crudo) / max(x1.n_paginas, 1) > 400                          # texto digital en todas las hojas: parece el PDF exportado del Excel, no el escaneo firmado
-            h("B", "B6", REV, "Falta confirmar que el formulario lleva las firmas",
-              "El formulario único va firmado por el director técnico y por el representante legal o apoderado. Las firmas son un dibujo: no se pueden comprobar por el texto."
-              + (" Este PDF trae texto digital en todas sus hojas: parece el PDF exportado del Excel y no el escaneo con las firmas." if digital else ""),
-              item=1, archivo=x1.nombre, como="Mira el PDF del formulario (paso ②, «Formulario único») y marca que lleva las firmas; si no las lleva, fírmalo, escanéalo y súbelo de nuevo.")
     if exencion:
         x6 = por_item.get(ITEM_ERL)
         if x6 is not None and not x6.error:
@@ -625,51 +611,6 @@ def auditar(plan: "nt.Plan", archivos: Dict[str, bytes], contexto: Optional[dict
                   como="Revísalo: si son imágenes sin texto, confirma a ojo; si están después de la cámara, ponlos antes.")
             else:
                 h("B", "B6", OK, "Exención de tarifa", "Están la carta del contador, la cédula y la tarjeta profesional, antes de la cámara de comercio.", item=ITEM_ERL, archivo=x6.nombre)
-
-    # ---- la declaración de manuales (suelta, «0.»): el portal la pide al someter un registro nuevo de riesgo I y IIa; en equipos biomédicos es el ítem 15 y se revisa arriba como cualquier ítem
-    it_man = next((it for it in plan.anexos if it.clave == ns.SIGLA_MANUALES), None)
-    if it_man is not None:
-        mans = [x for x in por_n.get(0, []) if re.search(r"\bmanuales?\b", _norm(x.nombre))]
-        if it_man.estado == nt.NA or (it_man.estado == nt.COND and it_man.aplica is False):
-            if mans:
-                h("B", "B8", NOTA, "Hay una declaración de manuales y el portal la pide solo para riesgo I y IIa", f"«{mans[0].nombre}». {it_man.condicion}", item=0, archivo=mans[0].nombre)
-        elif not mans:
-            if it_man.aplica is None:
-                h("B", "B8", REV, "Declaración de manuales: falta definir el riesgo", it_man.condicion, item=0, como="Elige el riesgo en el paso ①.")
-            else:
-                h("B", "B8", MAL, "Falta la declaración de manuales de operación y mantenimiento",
-                  "El portal la exige como documento obligatorio al someter un registro nuevo de riesgo I y IIa (PDF, máx. 10 MB), aunque el formulario de dispositivos médicos no la pida: "
-                  "carta del cliente que declare que posee manuales de operación y mantenimiento en idioma castellano y que los entrega al usuario, firmada por el representante legal.",
-                  item=0, como=f"Agrega «{ns.NOMBRE_SOMETER_MANUALES}.pdf» (la carta con el membrete del cliente, firmada).")
-        else:
-            x8 = mans[0]
-            if len(mans) > 1:
-                h("B", "B8", REV, f"Hay {len(mans)} declaraciones de manuales", "A SOMETER solo debe ir la firmada: " + ", ".join(f"«{m.nombre}»" for m in mans), item=0, archivo=x8.nombre,
-                  como="Deja una sola (la firmada).")
-            if x8.error:
-                pass                                                          # ya salió como «el PDF no se puede abrir»
-            else:
-                t8 = _norm(" ".join(_texto_paginas(x8, 1, x8.n_paginas)))
-                if not t8.strip():
-                    h("B", "B8", REV, "Declaración de manuales: no pude leer el texto", "Es una imagen sin texto: confirma a ojo que declara que posee manuales de operación y mantenimiento en castellano y que los entrega al usuario.",
-                      item=0, archivo=x8.nombre)
-                else:
-                    faltan8 = [k for k, pat in (("manuales de operación y mantenimiento", r"manuales? de operacion y mantenimiento"), ("idioma castellano", r"castellano|espanol"),
-                                                ("la entrega al usuario", r"entreg\w*[^.]{0,80}usuario|usuario[^.]{0,80}entreg\w*")) if not re.search(pat, t8)]
-                    if faltan8:
-                        h("B", "B8", REV, "Declaración de manuales: no encontré en el texto " + ", ".join(faltan8),
-                          "La declaración debe afirmar que posee manuales de operación y mantenimiento en idioma castellano y que los entrega al usuario.", item=0, archivo=x8.nombre,
-                          como="Revisa la carta.")
-                    else:
-                        h("B", "B8", OK, "Declaración de manuales", "Dice que posee manuales de operación y mantenimiento en castellano y que los entrega al usuario.", item=0, archivo=x8.nombre)
-                if "manuales_firmada" in ctx:                                 # la firma es un dibujo: la confirma la persona al mirar el PDF
-                    if ctx.get("manuales_firmada"):
-                        quien = str(ctx.get("manuales_firmada_por") or "")
-                        h("B", "B8", OK, "Declaración de manuales firmada", (f"Lo confirmó {quien}: " if quien else "Confirmado: ") + "lleva la firma del representante legal.", item=0, archivo=x8.nombre)
-                    else:
-                        h("B", "B8", REV, "Falta confirmar que la declaración de manuales lleva la firma del representante legal",
-                          "La carta va firmada por el representante legal; la firma es un dibujo y no se comprueba por el texto.", item=0, archivo=x8.nombre,
-                          como="Mira el PDF (paso ②, «Declaración de manuales») y marca que lleva la firma; si no la lleva, fírmala, escanéala y súbela de nuevo.")
 
     # ------------------------------------------------------------------ C. folios
     rangos: Dict[int, Tuple[int, int]] = {}
